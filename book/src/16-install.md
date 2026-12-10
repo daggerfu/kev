@@ -282,6 +282,7 @@ Kev на CPU запустится, но для интерактивного сц
 | `address already in use` | порт занят | другой `--port` |
 | `runs/kev not found, falling back to runs/smoke` | не указан `--run`, а чекпоинтов нет | указать `--run` или сначала прогнать smoke |
 | сервер стартует, но запрос висит | идёт скачивание или прогрев | дождаться строки `serving ...`, смотреть `latency_ms` |
+| `ollama pull` не скачал вес | нет сети или пропущен `--extra serve` | повторить `ollama pull` и посмотреть `api/tags` |
 
 > **Под капотом.** На CUDA `kev.serve` по умолчанию включает fused-ядра и CUDA graphs. Это не «магия установки»: fused
 > требует ровно `flash-linear-attention==0.5.2`, а graphs требуют, чтобы форма входа попала в допустимый bucket. Если
