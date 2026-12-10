@@ -127,9 +127,12 @@ KEV_BASE_URL=http://127.0.0.1:8009 uv run --extra serve python -m pytest tests/t
 # playground job
 cd playground && npm ci && npm run lint && npx next typegen && npx tsc --noEmit -p .
 ```
+- Not in CI but offline: `tests/test_skill_scripts.py` (the kev-finetune stdlib scripts; `uv run python -m pytest
+  tests/test_skill_scripts.py -q`). Every test module's docstring names its prerequisites and run command; for one test,
+  `uv run --extra serve python -m pytest tests/test_unit.py::<name> -q`.
 - `tests/test_model.py` is weight-backed (needs `runs/smoke-hl/00-trial-0/checkpoint` + a small base download, ~2.5 min,
-  local only). `tests/test_mlx.py` is Apple Silicon only (~30 s). `test_cuda_graphs_match_eager` needs CUDA: run
-  `uv run modal run modal_app.py::gpu_tests`.
+  local only; skips without the checkpoint). `tests/test_mlx.py` is Apple Silicon only (~30 s).
+  `test_cuda_graphs_match_eager` needs CUDA: run `uv run modal run modal_app.py::gpu_tests`.
 - `tests/test_conventions.py` is a table of "one canonical home" rules: `head.pt` via `kev.checkpoint`, `KEV_*` via
   `LoadOptions.from_env`, option keys via `api.question_keys`, context via `model.fits`/`MAX_PACKED`, device via
   `kev.device`, UTF-8 via `kev.suite.*`, suite manifests via `read_manifest`, `text_sha256` via `suite.text_digest`. Add a
@@ -173,7 +176,9 @@ cd playground && npm ci && npm run lint && npx next typegen && npx tsc --noEmit 
   `label_documents_v1.py`, `freeze_*.py`, `review_calibration_screen.py`, `compare_*.py`, `verify_claims.py`, `plot_*.py`).
 - `space/` — Gradio demo. `playground/` — Next 16 demo. `skills/` — published skills. `experiments/rounds/` — round specs;
   `experiments/releases/` — model-card evidence. `tests/` — see above. `tools/review/` — PR review web app.
-  `book/` — textbook source: `PLAN.md`, later `src/`, `code/`, `build.py`; `out/` is gitignored.
+  `book/` — Russian textbook (`PLAN.md` outline, `book.yaml`, `src/`, `code/`); prose is Russian, code/commands/API names
+  English. Build the PDF with `uv run --no-project --with weasyprint --with markdown-it-py --with pygments --with pyyaml
+  python book/build.py` (`--no-project` avoids a ~50 min torch resolve); `book/out/` is gitignored.
 
 ## Data and suites
 - `evals/<version>/<suite>/{manifest.json, *.jsonl}` with `train/calibration/development/test`. Manifests pin dataset/base
@@ -205,14 +210,15 @@ cd playground && npm ci && npm run lint && npx next typegen && npx tsc --noEmit 
   names what both implementations expose.
 - LoRA is merged in fp32 then cast to bf16 (`KEV_MERGE=0` keeps it unmerged, torch only); bf16 is the default on CUDA/MPS
   (`KEV_DTYPE=fp32` for the exact path). Checkpoints trained with `--weights_dtype bf16` always load bf16, unmerged.
-- Serving context: 8,192 tokens for a state, 8,192 for a question branch. No limit on questions per request: the row form
-  runs `rows_per_pass` rows per pass; attention-only models switch from the packed mask to rows above `SERVE_MAX_PACKED`.
-  `n_perm` on `/permute` is 1..64.
+- Serving context: up to 8,192 state tokens, and a row (state + one question branch) up to 8,192; `SERVE_MAX_PACKED`
+  (16,384) bounds a packed pass. No limit on questions per request: the row form runs `rows_per_pass` rows per pass;
+  attention-only models switch from the packed mask to rows above `SERVE_MAX_PACKED`. `n_perm` on `/permute` is 1..64.
 - Prefix cache: `KEV_PREFIX_CACHE=4`; `KEV_PREFIX_MIN_TOKENS` defaults to the model's `prefix_min_tokens` (384 for
   attention-only torch, 0 for hybrid/MLX because a miss would recompute the state per question).
 - Any serving change must keep `tests/test_model.py` (merged vs unmerged, prefix vs full pass, bucket padding) and
   `tests/test_mlx.py` (MLX vs fp32 torch, prefix vs row form, isolation) passing. Report performance numbers on the fp32
-  unmerged path. `scripts/mlx_parity.py --run <ckpt>` is the fuller read.
+  unmerged path; `scripts/serving_bench.py --run <ckpt>` measures CUDA serving parity/latency (the tool behind the model
+  cards), and `scripts/mlx_parity.py --run <ckpt>` is the fuller MLX read.
 
 ## Research protocol (see PLAN.md, "Standing rules")
 - **Register before training or reading.** The PLAN.md section and `experiments/rounds/r<N>.json` are committed first; that

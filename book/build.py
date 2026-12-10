@@ -172,9 +172,10 @@ def build() -> Path:
             headings: list[dict] = []
             body = add_heading_ids(body, chapter["number"], headings)
             # The chapter opener: number, then the title from the Markdown.
+            kicker = chapter.get("kicker", f'Глава {chapter["number"]}')
             body = body.replace(
                 "<h1",
-                f'<div class="chapter-kicker">Глава {html.escape(chapter["number"])}</div><h1',
+                f'<div class="chapter-kicker">{html.escape(kicker)}</div><h1',
                 1,
             )
             part_html += f'<section class="chapter">{body}</section>'
