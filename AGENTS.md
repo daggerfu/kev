@@ -73,9 +73,10 @@ uv run python -m kev.train --n_per_source 40 --accum 4 --out runs/smoke
   `runs/<study>.watch.json`), pulls finished studies, and launches each arm's reads once (launch intent written first;
   per-arm lock), 60 s apart; then writes `runs/r<N>-readout/round<N>.json`. `confirm --stage <s>` writes
   `runs/r<N>-verdict/<size>-<s>.json`.
-- Rounds 5-18 are recorded (`"archive": "research-archive-2026-09-24"`): their plans, reads and per-round scripts live on
-  that tag, not main. `validate` names what this checkout lacks instead of failing; `launch`/`watch`/`launch-reads` refuse
-  an archived round. A new round is a new spec without `archive` and must have its plans and parents' reads present.
+- Rounds 5-18 carry `"archive": "research-archive-2026-09-24"`: their plans, reads and per-round scripts live on that tag,
+  not main. `validate` names what this checkout lacks instead of failing; `launch`/`watch`/`launch-reads` refuse an archived
+  round. Round 19 (`experiments/rounds/r19.json`, plans in `experiments/round19/`) is the live registered round on main. A
+  new round is a new spec without `archive` and must have its plans and parents' reads present.
 - `uv run python -m kev.autoresearch session <specs> --spend-start X --spend-cap Y` runs registered rounds to their
   read-outs under a spend cap and never confirms; it also has `leaderboard`, `release-check`, `compare`. Follow
   `docs/autoresearch.md` for an unattended session.
@@ -93,9 +94,10 @@ uv run python -m kev.train --n_per_source 40 --accum 4 --out runs/smoke
 
 ### Serve, publish, demos
 - `uv run --extra serve python -m kev.serve --run jaredpalmer/kev-4b --port 8009` (`--run` defaults to `runs/kev`, falls
-  back to `runs/smoke`; the playground proxies :8009). Routes: `POST /v1/systemone`, `/v1/systemone/permute`,
-  `/v1/systemone/separate`, `GET /v1/models`; `x-typesafe-request-id` on every response; bearer auth when `KEV_API_KEY` is
-  set (unset = open). SDK: `TypeSafeClient(api_key="local", base_url="http://127.0.0.1:8009", model="kev-latest")`.
+  back to `runs/smoke`; `--port` defaults to 8008 but the playground `KEV_API` and README assume 8009, so pass it). Routes:
+  `POST /v1/systemone`, `/v1/systemone/permute`, `/v1/systemone/separate`, `GET /v1/models`; `x-typesafe-request-id` on
+  every response; bearer auth when `KEV_API_KEY` is set (unset = open). SDK: `TypeSafeClient(api_key="local",
+  base_url="http://127.0.0.1:8009", model="kev-latest")`.
 - CUDA defaults: bf16, fused Qwen3.5 kernels (`KEV_FUSED=0`), CUDA graphs (`KEV_CUDA_GRAPHS=0`). `kev/fused_qwen35.py`
   requires fla 0.5.2 exactly and refuses others. `kev/cuda_graphs.py` owns admission, bucketed replay, capture policy and
   `stats()`; `kev.serve.Server` batches queued passes on one model thread; a failed capture leaves that bucket eager.
@@ -131,7 +133,7 @@ cd playground && npm ci && npm run lint && npx next typegen && npx tsc --noEmit 
   tests/test_skill_scripts.py -q`). Every test module's docstring names its prerequisites and run command; for one test,
   `uv run --extra serve python -m pytest tests/test_unit.py::<name> -q`.
 - `tests/test_model.py` is weight-backed (needs `runs/smoke-hl/00-trial-0/checkpoint` + a small base download, ~2.5 min,
-  local only; skips without the checkpoint). `tests/test_mlx.py` is Apple Silicon only (~30 s).
+  local only; skips without the checkpoint). `tests/test_mlx.py` is Apple Silicon only (~2 min).
   `test_cuda_graphs_match_eager` needs CUDA: run `uv run modal run modal_app.py::gpu_tests`.
 - `tests/test_conventions.py` is a table of "one canonical home" rules: `head.pt` via `kev.checkpoint`, `KEV_*` via
   `LoadOptions.from_env`, option keys via `api.question_keys`, context via `model.fits`/`MAX_PACKED`, device via

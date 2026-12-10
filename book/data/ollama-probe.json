@@ -2,13 +2,85 @@
   "api": "http://127.0.0.1:11434",
   "rows": 10,
   "results": {
+    "kev:latest": {
+      "model": "kev:latest",
+      "meta": {
+        "family": "qwen35",
+        "parameters": "9.0B",
+        "quantization": "Q4_K_M",
+        "context_length": 262144,
+        "num_ctx": 73728,
+        "capabilities": [
+          "decision"
+        ]
+      },
+      "latency": {
+        "ms": 261,
+        "ms_all": [
+          261,
+          252,
+          261
+        ],
+        "input_tokens": 146,
+        "answers": {
+          "route": {
+            "type": "choice",
+            "choice": "returns",
+            "probabilities": {
+              "billing": 0.22614263102237436,
+              "returns": 0.7623645904675705,
+              "technical": 0.011492778510055037
+            },
+            "confidence": 0.6435468857013558
+          },
+          "refund": {
+            "type": "noul",
+            "noul": 0.19916666313585318
+          },
+          "urgency": {
+            "type": "score",
+            "score": 1.0841036166586993,
+            "legend": {
+              "0": "Routine",
+              "1": "Soon",
+              "2": "Immediate"
+            },
+            "probabilities": {
+              "0": 0.20946033768814717,
+              "1": 0.4969757079650062,
+              "2": 0.29356395434684657
+            },
+            "confidence": 0.2454635619475093
+          }
+        }
+      },
+      "accuracy": {
+        "n": 10,
+        "accuracy": 0.6,
+        "mean_confidence": 0.903,
+        "median_ms": 240,
+        "parse_failures": 8,
+        "misses": []
+      }
+    },
     "laya": {
       "model": "laya",
+      "meta": {
+        "family": "modern-bert",
+        "parameters": "421.03M",
+        "quantization": "BF16",
+        "context_length": 8192,
+        "num_ctx": 512,
+        "capabilities": [
+          "decision"
+        ]
+      },
       "latency": {
-        "ms": 7034,
+        "ms": 76,
         "ms_all": [
-          8819,
-          5248
+          106,
+          76,
+          71
         ],
         "input_tokens": 179,
         "answers": {
@@ -16,28 +88,28 @@
             "type": "choice",
             "choice": "billing",
             "probabilities": {
-              "billing": 0.8451584750791554,
-              "returns": 0.12993556437523615,
-              "technical": 0.024905960545608417
+              "billing": 0.8456888302013513,
+              "returns": 0.12947307337152206,
+              "technical": 0.024838096427126644
             },
-            "confidence": 0.7677377126187331
+            "confidence": 0.7685332453020268
           },
           "refund": {
             "type": "noul",
-            "noul": 0.5725479523811315
+            "noul": 0.5662458641752312
           },
           "urgency": {
             "type": "score",
-            "score": 1.2648897992662862,
+            "score": 1.2641709824692062,
             "legend": {
               "0": "Routine",
               "1": "Soon",
               "2": "Immediate"
             },
             "probabilities": {
-              "0": 0.21727498598506217,
-              "1": 0.3005602287635897,
-              "2": 0.48216478525134826
+              "0": 0.21871525803373743,
+              "1": 0.29839850146331903,
+              "2": 0.4828862405029436
             },
             "confidence": 0.0
           }
@@ -46,19 +118,30 @@
       "accuracy": {
         "n": 10,
         "accuracy": 0.6,
-        "mean_confidence": 0.85,
-        "median_ms": 4593,
+        "mean_confidence": 0.846,
+        "median_ms": 76,
         "parse_failures": 8,
         "misses": []
       }
     },
     "tev1:0.8b": {
       "model": "tev1:0.8b",
+      "meta": {
+        "family": "qwen35",
+        "parameters": "772.85M",
+        "quantization": "Q8_0",
+        "context_length": 262144,
+        "num_ctx": 8192,
+        "capabilities": [
+          "decision"
+        ]
+      },
       "latency": {
-        "ms": 11384,
+        "ms": 78,
         "ms_all": [
-          13924,
-          8845
+          125,
+          78,
+          75
         ],
         "input_tokens": 435,
         "answers": {
@@ -66,38 +149,38 @@
             "type": "choice",
             "choice": "billing",
             "probabilities": {
-              "billing": 0.8167090912094461,
-              "returns": 0.182028514574975,
-              "technical": 0.001262394215578851
+              "billing": 0.8064476923776406,
+              "returns": 0.19243834225138137,
+              "technical": 0.0011139653709780059
             },
-            "confidence": 0.7250636368141692
+            "confidence": 0.7096715385664608
           },
           "refund": {
             "type": "noul",
-            "noul": 0.17447345493813612
+            "noul": 0.18927335933877376
           },
           "urgency": {
             "type": "score",
-            "score": 1.694732374877804,
+            "score": 1.685459275796046,
             "legend": {
               "0": "Routine",
               "1": "Soon",
               "2": "Immediate"
             },
             "probabilities": {
-              "0": 0.04150208761929142,
-              "1": 0.22226344988361305,
-              "2": 0.7362344624970955
+              "0": 0.04545179962073488,
+              "1": 0.22363712496248414,
+              "2": 0.7309110754167809
             },
-            "confidence": 0.5420985623167063
+            "confidence": 0.5281889136940692
           }
         }
       },
       "accuracy": {
         "n": 10,
         "accuracy": 0.5,
-        "mean_confidence": 0.82,
-        "median_ms": 10768,
+        "mean_confidence": 0.822,
+        "median_ms": 48,
         "parse_failures": 8,
         "misses": [
           {
@@ -110,67 +193,23 @@
     },
     "d1-omni": {
       "model": "d1-omni",
-      "latency": {
-        "ms": 6708,
-        "ms_all": [
-          5023,
-          8394
-        ],
-        "input_tokens": 193,
-        "answers": {
-          "route": {
-            "type": "choice",
-            "choice": "returns",
-            "probabilities": {
-              "billing": 0.4049094448701871,
-              "returns": 0.5188302685234448,
-              "technical": 0.07626028660636805
-            },
-            "confidence": 0.27824540278516724
-          },
-          "refund": {
-            "type": "noul",
-            "noul": 0.09020362134934728
-          },
-          "urgency": {
-            "type": "score",
-            "score": 0.40548578957346926,
-            "legend": {
-              "0": "Routine",
-              "1": "Soon",
-              "2": "Immediate"
-            },
-            "probabilities": {
-              "0": 0.643846337934197,
-              "1": 0.3068215345581366,
-              "2": 0.04933212750766634
-            },
-            "confidence": 0.39177131563979606
-          }
-        }
-      },
-      "accuracy": {
-        "n": 10,
-        "accuracy": 0.5,
-        "mean_confidence": 0.869,
-        "median_ms": 5051,
-        "parse_failures": 8,
-        "misses": [
-          {
-            "id": "mnli/validation_matched/4935",
-            "want": "neutral",
-            "got": "entailment"
-          }
+      "meta": {
+        "family": "lfm2",
+        "parameters": "380.73M",
+        "quantization": "Q8_0",
+        "context_length": 128000,
+        "num_ctx": 16384,
+        "capabilities": [
+          "decision",
+          "vision"
         ]
-      }
-    },
-    "d1": {
-      "model": "d1",
+      },
       "latency": {
-        "ms": 19876,
+        "ms": 37,
         "ms_all": [
-          21030,
-          18723
+          38,
+          37,
+          35
         ],
         "input_tokens": 193,
         "answers": {
@@ -178,38 +217,38 @@
             "type": "choice",
             "choice": "returns",
             "probabilities": {
-              "billing": 0.4129727022355966,
-              "returns": 0.5820750225949075,
-              "technical": 0.004952275169495882
+              "billing": 0.391823505705362,
+              "returns": 0.5286068569833593,
+              "technical": 0.07956963731127867
             },
-            "confidence": 0.37311253389236126
+            "confidence": 0.29291028547503895
           },
           "refund": {
             "type": "noul",
-            "noul": 0.029931297644971957
+            "noul": 0.0816818961851089
           },
           "urgency": {
             "type": "score",
-            "score": 1.0914823056587952,
+            "score": 0.3818604649577107,
             "legend": {
               "0": "Routine",
               "1": "Soon",
               "2": "Immediate"
             },
             "probabilities": {
-              "0": 0.2325833638325885,
-              "1": 0.44335096667602775,
-              "2": 0.32406566949138377
+              "0": 0.6659161101551263,
+              "1": 0.28630731473203674,
+              "2": 0.047776575112836984
             },
-            "confidence": 0.16502645001404148
+            "confidence": 0.4272093025634339
           }
         }
       },
       "accuracy": {
         "n": 10,
         "accuracy": 0.5,
-        "mean_confidence": 0.874,
-        "median_ms": 20983,
+        "mean_confidence": 0.887,
+        "median_ms": 25,
         "parse_failures": 8,
         "misses": [
           {
