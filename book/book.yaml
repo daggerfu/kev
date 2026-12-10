@@ -1,0 +1,16 @@
+title: "Kev и decision models"
+subtitle: "Практический учебник: от первого запроса до собственного чекпоинта"
+author: "Jared Palmer"
+date: "10 декабря 2026"
+edition: "Черновик: главы 1–2"
+lang: "ru"
+
+parts:
+  - name: "I. Decision models"
+    chapters:
+      - file: "src/01-decision-models.md"
+        number: "1"
+        title: "Что такое decision model"
+      - file: "src/02-ollama-catalog.md"
+        number: "2"
+        title: "Каталог decision-моделей"

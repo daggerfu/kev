@@ -1,0 +1,376 @@
+/* Kev textbook — A4, light theme, one accent. */
+
+@page {
+  size: A4;
+  margin: 21mm 20mm 19mm;
+  @top-left {
+    content: "Kev и decision models";
+    font-family: "Liberation Sans", sans-serif;
+    font-size: 7.5pt;
+    color: #8a8a8a;
+    letter-spacing: 0.02em;
+  }
+  @top-right {
+    content: string(chapter);
+    font-family: "Liberation Sans", sans-serif;
+    font-size: 7.5pt;
+    color: #8a8a8a;
+  }
+  @bottom-center {
+    content: counter(page);
+    font-family: "Liberation Sans", sans-serif;
+    font-size: 8pt;
+    color: #6b6b6b;
+  }
+}
+
+@page cover {
+  margin: 0;
+  @top-left { content: none; }
+  @top-right { content: none; }
+  @bottom-center { content: none; }
+}
+
+@page toc {
+  @top-right { content: "Содержание"; }
+}
+
+html {
+  font-size: 11pt;
+}
+
+body {
+  margin: 0;
+  font-family: "Liberation Serif", "DejaVu Serif", serif;
+  font-size: 11pt;
+  line-height: 1.55;
+  color: #1a1a1a;
+  text-align: left;
+  hyphens: auto;
+}
+
+p {
+  margin: 0 0 0.62em;
+  orphans: 3;
+  widows: 3;
+}
+
+strong { font-weight: bold; }
+em { font-style: italic; }
+
+a {
+  color: #1d4ed8;
+  text-decoration: none;
+}
+
+/* ---- cover ---------------------------------------------------------------- */
+
+.cover {
+  page: cover;
+  height: 297mm;
+  padding: 30mm 26mm 24mm;
+  box-sizing: border-box;
+  position: relative;
+  background: #ffffff;
+  string-set: chapter "";
+}
+
+.cover-rule {
+  width: 18mm;
+  height: 3px;
+  background: #1d4ed8;
+  margin-bottom: 12mm;
+}
+
+.cover-kicker,
+.part-kicker,
+.toc-kicker,
+.chapter-kicker {
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 8.5pt;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #1d4ed8;
+}
+
+.cover h1 {
+  margin: 7mm 0 6mm;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 36pt;
+  line-height: 1.08;
+  letter-spacing: -0.02em;
+  font-weight: bold;
+  max-width: 150mm;
+}
+
+.cover-subtitle {
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 14pt;
+  line-height: 1.35;
+  color: #4b4b4b;
+  max-width: 145mm;
+  margin: 0;
+}
+
+.cover-meta {
+  position: absolute;
+  left: 26mm;
+  bottom: 24mm;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 9pt;
+  line-height: 1.7;
+  color: #5b5b5b;
+}
+
+/* ---- table of contents ---------------------------------------------------- */
+
+.toc {
+  page: toc;
+  break-before: page;
+}
+
+.toc-kicker {
+  margin-bottom: 8mm;
+  break-after: avoid;
+}
+
+.toc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 9.5pt;
+  break-inside: auto;
+}
+
+.toc-table tr {
+  break-inside: avoid;
+}
+
+.toc-table td {
+  padding: 1.2mm 0;
+  vertical-align: baseline;
+  border: 0;
+}
+
+.toc-part td {
+  padding-top: 6mm;
+  padding-bottom: 2mm;
+  font-size: 8pt;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #8a8a8a;
+  border-bottom: 0.6pt solid #d8d8d8;
+}
+
+.toc-chapter td {
+  padding-top: 2.2mm;
+  font-weight: bold;
+}
+
+.toc-section .toc-title {
+  padding-left: 7mm;
+  color: #444444;
+}
+
+.toc-table a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.toc-page {
+  width: 14mm;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.toc-page a::after {
+  content: target-counter(attr(href), page);
+  color: #6b6b6b;
+  font-weight: normal;
+}
+
+/* ---- part divider --------------------------------------------------------- */
+
+.part-page {
+  break-before: page;
+  padding-top: 48mm;
+  string-set: chapter "";
+}
+
+.part-page h1 {
+  margin: 8mm 0 0;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 30pt;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  max-width: 140mm;
+  border: 0;
+  padding: 0;
+}
+
+/* ---- chapter -------------------------------------------------------------- */
+
+.chapter {
+  break-before: page;
+}
+
+.chapter-kicker {
+  margin-bottom: 3mm;
+}
+
+.chapter h1 {
+  string-set: chapter content();
+  margin: 0 0 6mm;
+  padding-bottom: 5mm;
+  border-bottom: 0.8pt solid #d8d8d8;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 27pt;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  font-weight: bold;
+}
+
+.chapter h2 {
+  margin: 9mm 0 3mm;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 15.5pt;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  break-after: avoid;
+}
+
+.chapter h3 {
+  margin: 6mm 0 2mm;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 11.5pt;
+  break-after: avoid;
+}
+
+.chapter > p:first-of-type {
+  font-size: 11.5pt;
+}
+
+/* ---- blockquotes as callouts --------------------------------------------- */
+
+blockquote {
+  margin: 4mm 0 4.5mm;
+  padding: 3.2mm 4.5mm;
+  border-left: 2.5pt solid #1d4ed8;
+  background: #f7f8fb;
+  font-size: 10.2pt;
+  line-height: 1.5;
+  break-inside: avoid;
+}
+
+blockquote p {
+  margin: 0 0 0.45em;
+}
+
+blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+/* ---- tables --------------------------------------------------------------- */
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 3.5mm 0 4.5mm;
+  font-family: "Liberation Sans", sans-serif;
+  font-size: 8.7pt;
+  line-height: 1.35;
+  break-inside: auto;
+}
+
+thead {
+  display: table-header-group;
+}
+
+tr {
+  break-inside: avoid;
+}
+
+th {
+  text-align: left;
+  font-weight: bold;
+  color: #1a1a1a;
+  border-bottom: 0.9pt solid #1a1a1a;
+  padding: 1.6mm 2mm;
+  vertical-align: bottom;
+}
+
+td {
+  border-bottom: 0.5pt solid #dcdcdc;
+  padding: 1.6mm 2mm;
+  vertical-align: top;
+  hyphens: manual;
+}
+
+tr:last-child td {
+  border-bottom: 0.9pt solid #1a1a1a;
+}
+
+.toc table {
+  break-inside: auto;
+}
+
+/* ---- code ----------------------------------------------------------------- */
+
+code {
+  font-family: "Liberation Mono", "DejaVu Sans Mono", monospace;
+  font-size: 8.7pt;
+  background: #f2f2f4;
+  padding: 0 0.5mm;
+  border-radius: 1.5mm;
+}
+
+pre.code-block {
+  margin: 3.5mm 0 4.5mm;
+  padding: 3.2mm 4mm;
+  background: #f7f7f9;
+  border-left: 2.5pt solid #d0d0d6;
+  font-family: "Liberation Mono", "DejaVu Sans Mono", monospace;
+  font-size: 8.1pt;
+  line-height: 1.42;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  /* Long listings may split across pages; short ones stay whole because
+     there is always room for a few more lines. */
+  break-inside: auto;
+  orphans: 4;
+  widows: 4;
+}
+
+pre.code-block code {
+  background: transparent;
+  padding: 0;
+  font-size: inherit;
+  border-radius: 0;
+}
+
+/* Generated Pygments classes are appended by build.py. */
+
+/* ---- exercises and misc --------------------------------------------------- */
+
+.chapter h2 + p {
+  margin-top: 0.2em;
+}
+
+ul, ol {
+  margin: 0 0 0.8em 5.5mm;
+  padding: 0;
+}
+
+li {
+  margin-bottom: 0.35em;
+}
+
+li > p {
+  margin-bottom: 0.25em;
+}
+
+hr {
+  border: 0;
+  border-top: 0.6pt solid #d8d8d8;
+  margin: 6mm 0;
+}

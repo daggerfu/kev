@@ -1,0 +1,224 @@
+{
+  "api": "http://127.0.0.1:11434",
+  "rows": 10,
+  "results": {
+    "laya": {
+      "model": "laya",
+      "latency": {
+        "ms": 7034,
+        "ms_all": [
+          8819,
+          5248
+        ],
+        "input_tokens": 179,
+        "answers": {
+          "route": {
+            "type": "choice",
+            "choice": "billing",
+            "probabilities": {
+              "billing": 0.8451584750791554,
+              "returns": 0.12993556437523615,
+              "technical": 0.024905960545608417
+            },
+            "confidence": 0.7677377126187331
+          },
+          "refund": {
+            "type": "noul",
+            "noul": 0.5725479523811315
+          },
+          "urgency": {
+            "type": "score",
+            "score": 1.2648897992662862,
+            "legend": {
+              "0": "Routine",
+              "1": "Soon",
+              "2": "Immediate"
+            },
+            "probabilities": {
+              "0": 0.21727498598506217,
+              "1": 0.3005602287635897,
+              "2": 0.48216478525134826
+            },
+            "confidence": 0.0
+          }
+        }
+      },
+      "accuracy": {
+        "n": 10,
+        "accuracy": 0.6,
+        "mean_confidence": 0.85,
+        "median_ms": 4593,
+        "parse_failures": 8,
+        "misses": []
+      }
+    },
+    "tev1:0.8b": {
+      "model": "tev1:0.8b",
+      "latency": {
+        "ms": 11384,
+        "ms_all": [
+          13924,
+          8845
+        ],
+        "input_tokens": 435,
+        "answers": {
+          "route": {
+            "type": "choice",
+            "choice": "billing",
+            "probabilities": {
+              "billing": 0.8167090912094461,
+              "returns": 0.182028514574975,
+              "technical": 0.001262394215578851
+            },
+            "confidence": 0.7250636368141692
+          },
+          "refund": {
+            "type": "noul",
+            "noul": 0.17447345493813612
+          },
+          "urgency": {
+            "type": "score",
+            "score": 1.694732374877804,
+            "legend": {
+              "0": "Routine",
+              "1": "Soon",
+              "2": "Immediate"
+            },
+            "probabilities": {
+              "0": 0.04150208761929142,
+              "1": 0.22226344988361305,
+              "2": 0.7362344624970955
+            },
+            "confidence": 0.5420985623167063
+          }
+        }
+      },
+      "accuracy": {
+        "n": 10,
+        "accuracy": 0.5,
+        "mean_confidence": 0.82,
+        "median_ms": 10768,
+        "parse_failures": 8,
+        "misses": [
+          {
+            "id": "mnli/validation_matched/4935",
+            "want": "neutral",
+            "got": "entailment"
+          }
+        ]
+      }
+    },
+    "d1-omni": {
+      "model": "d1-omni",
+      "latency": {
+        "ms": 6708,
+        "ms_all": [
+          5023,
+          8394
+        ],
+        "input_tokens": 193,
+        "answers": {
+          "route": {
+            "type": "choice",
+            "choice": "returns",
+            "probabilities": {
+              "billing": 0.4049094448701871,
+              "returns": 0.5188302685234448,
+              "technical": 0.07626028660636805
+            },
+            "confidence": 0.27824540278516724
+          },
+          "refund": {
+            "type": "noul",
+            "noul": 0.09020362134934728
+          },
+          "urgency": {
+            "type": "score",
+            "score": 0.40548578957346926,
+            "legend": {
+              "0": "Routine",
+              "1": "Soon",
+              "2": "Immediate"
+            },
+            "probabilities": {
+              "0": 0.643846337934197,
+              "1": 0.3068215345581366,
+              "2": 0.04933212750766634
+            },
+            "confidence": 0.39177131563979606
+          }
+        }
+      },
+      "accuracy": {
+        "n": 10,
+        "accuracy": 0.5,
+        "mean_confidence": 0.869,
+        "median_ms": 5051,
+        "parse_failures": 8,
+        "misses": [
+          {
+            "id": "mnli/validation_matched/4935",
+            "want": "neutral",
+            "got": "entailment"
+          }
+        ]
+      }
+    },
+    "d1": {
+      "model": "d1",
+      "latency": {
+        "ms": 19876,
+        "ms_all": [
+          21030,
+          18723
+        ],
+        "input_tokens": 193,
+        "answers": {
+          "route": {
+            "type": "choice",
+            "choice": "returns",
+            "probabilities": {
+              "billing": 0.4129727022355966,
+              "returns": 0.5820750225949075,
+              "technical": 0.004952275169495882
+            },
+            "confidence": 0.37311253389236126
+          },
+          "refund": {
+            "type": "noul",
+            "noul": 0.029931297644971957
+          },
+          "urgency": {
+            "type": "score",
+            "score": 1.0914823056587952,
+            "legend": {
+              "0": "Routine",
+              "1": "Soon",
+              "2": "Immediate"
+            },
+            "probabilities": {
+              "0": 0.2325833638325885,
+              "1": 0.44335096667602775,
+              "2": 0.32406566949138377
+            },
+            "confidence": 0.16502645001404148
+          }
+        }
+      },
+      "accuracy": {
+        "n": 10,
+        "accuracy": 0.5,
+        "mean_confidence": 0.874,
+        "median_ms": 20983,
+        "parse_failures": 8,
+        "misses": [
+          {
+            "id": "mnli/validation_matched/4935",
+            "want": "neutral",
+            "got": "entailment"
+          }
+        ]
+      }
+    }
+  }
+}

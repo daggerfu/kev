@@ -194,3 +194,6 @@ evals/round6/b1v2/train.jsonl
 runs/documents-v2-work/
 # hard-v1 train partition (23 MB; sha256 in evals/hard-v1/manifest.json; scripts/build_hard_v1.py regenerates the same bytes)
 evals/hard-v1/train.jsonl
+
+# the textbook build output (book/src + book/build.py are tracked; the PDF is regenerated)
+book/out/
