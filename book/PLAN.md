@@ -1,11 +1,12 @@
 # План книги «Kev и decision models»
 
-Статус: согласован, к реализации. Дата: 2026-12-10.
+Статус: черновик полной рукописи. Расширенные главы 39–44 и приложения C–G слиты 2026-12-11.
+Дата: 2026-12-11 (первый план — 2026-12-10).
 Автор: Jared Palmer / OpenCode. Язык книги: русский; код, команды, имена API — английский.
 
 ## 1. Результат
 
-Один самодостаточный PDF-учебник: **≈205 страниц A4** (жёсткий минимум — 100), собранный из Markdown-исходников
+Один самодостаточный PDF-учебник: **≈275 страниц A4** (жёсткий минимум — 100), собранный из Markdown-исходников
 в этом репозитории. Не пересказ README: книга ведёт от «что такое decision model» до собственного дообученного и
 задеплоенного чекпоинта, с работающими примерами, разбором внутренностей Kev и отдельной главой про шахматы.
 
@@ -19,14 +20,15 @@ ML-исследователем. Математика даётся обзорн�
 - **Математика:** одна вводная глава (8 стр.) + врезки в прикладных главах. Без теорем, доказательств и measure theory.
   Байес, categorical/softmax, энтропия/KL, LLN/CLT, Монте-Карло, bootstrap, proper scoring rules, калибровка — с
   числовыми примерами «на пальцах» и указанием, где именно это живёт в Kev.
-- **Практика:** части III–IV — самые большие (≈92 стр. против ≈82 на теорию и внутренности).
+- **Практика:** части III–IV — самые большие (≈95 стр. против ≈82 на теорию и внутренности).
 - **PDF:** A4, светлая тема, HTML/CSS → WeasyPrint (согласовано). Шрифты Liberation Serif/Sans/Mono (кириллица есть
   в системе), код — Pygments. TOC с номерами страниц, колонтитулы, врезки, подписи к рисункам.
 - **Версионирование:** в предисловии фиксируются git-коммит `kev`, ревизии чекпоинтов и дата прогонов. Числа в тексте
   берутся из committed-отчётов (`runs/*/report.json`, `docs/claims.json`), а не пересчитываются вручную.
-- **GPU:** сейчас не нужен. Пишем и проверяем на CPU/маленькой модели. GPU понадобится только к главе 25 (delta
+- **GPU:** сейчас не нужен. Пишем и проверяем на CPU/маленькой модели. GPU понадобится только к главе 34 (delta
   training); сигнал и точный список прогонов — в разделе 10.
-- **Каталог моделей (глава 2):** обзор всех decision-моделей, доступных в Ollama, с честными оговорками. Размер,
+- **Каталог моделей (глава 2):** обзор всех decision-моделей категории `decision` в Ollama (14 имён на снимке
+  2026-12-10), с честными оговорками. Размер,
   квантизация, контекст и модальность берутся из `ollama show`/`ollama list` на этой машине; качество — из
   опубликованных отчётов вендоров с указанием, на каком наборе оно получено; скорость — из локального замера
   `book/code/python/ollama_probe.py` плюс опубликованные цифры с указанием железа. Цифры разных вендоров не
@@ -36,51 +38,66 @@ ML-исследователем. Математика даётся обзорн�
 
 Уровни: ⚪ базовый, 🔵 продвинутый, ⚫ исследовательский (можно пропускать).
 
+«Стр.» — оценка по текущим word counts (≈450 слов на страницу A4), а не измерение собранного PDF.
+
 | Часть | Глава | Стр. | Ур. | Что внутри |
 |---|---|---:|---|---|
-| **0** | Как читать, обозначения, что установить | 5 | ⚪ | Три уровня, структура репозитория, где данные и отчёты |
-| **I. Decision models** | 1. Что такое decision model | 6 | ⚪ | Генерация vs классификация vs извлечение; prefill-only; один forward pass; Jev/System One |
-| | 2. Каталог decision-моделей в Ollama | 10 | ⚪ | Kev, Tev1, Nimble, Clef/Clef Flash, d3, pplx-decider, d1/d1-omni, laya: параметры, квантизация, модальность, контекст; бенчмарки вендоров и почему их нельзя сравнивать; данные обучения; локальный замер; как выбрать |
-| | 3. Контракт System One | 4 | ⚪ | `state`, `questions`, `noul/choice/score`, `answers`, `usage`; инварианты |
-| | 4. Вероятностный минимум | 8 | ⚪🔵 | События, условная вероятность, Байес; случайные величины; categorical и softmax; энтропия, CE, KL; LLN/CLT; Монте-Карло, bootstrap, CI; proper scoring rules; argmax vs sampling |
-| | 5. Архитектура Jev и Kev | 6 | 🔵 | State prefix, изолированные ветки, pointer readout по границам опций; packed vs rows |
-| | 6. Вероятности, калибровка, селекция | 7 | 🔵 | ECE/Brier/NLL, reliability diagram, coverage@error, AURC, confident errors, температура, OOF/grouped CV |
-| | 7. Инварианты и слабые места | 5 | 🔵 | Перестановка опций, изоляция, unknowable, длинный контекст, даты, галлюцинации vs уверенность |
-| | 8. Когда Kev не нужен | 2 | ⚪ | Генерация, CoT, огромные пространства метк, строгая логика; чек-лист выбора |
-| **II. Внутренности** | 9. Карта репозитория и поток данных | 4 | 🔵 | `record → encode → forward → pointer → answers`; `data/model/api/checkpoint` |
-| | 10. Токенизация, делимитеры, маски | 4 | 🔵 | `<|fim_prefix|>`, `user_tokens`, `branch_mask`, `fits`, `MAX_*` |
-| | 11. Модель: Qwen3.5, LoRA, head | 6 | 🔵 | DeltaNet/attention, `lora_targets`, `PointerHead`, температура в `head.pt`, full-weight |
-| | 12. Чекпоинты и `LoadOptions` | 4 | 🔵 | LoRA vs full, `Meta`, `weights_sha256`, `KEV_*`, MLX, fused, CUDA graphs |
+| **0** | 0. Предисловие: как читать | 3 | ⚪ | Три уровня, структура репозитория, где данные и отчёты, пин версии |
+| **I. Decision models** | 1. Что такое decision model | 5 | ⚪ | Генерация vs классификация vs извлечение; prefill-only; один forward pass; Jev/System One |
+| | 2. Каталог decision-моделей в Ollama | 8 | ⚪ | 14 имён категории `decision`: параметры, квантизация, модальность, контекст; бенчмарки вендоров и почему их нельзя сравнивать; данные обучения; локальный замер; как выбрать |
+| | 3. Контракт System One | 8 | ⚪ | `state`, `questions`, `noul/choice/score`, `answers`, `usage`; инварианты |
+| | 4. Вероятностный минимум | 2 | ⚪🔵 | События, условная вероятность, Байес; случайные величины; categorical и softmax; энтропия, CE, KL; LLN/CLT; Монте-Карло, bootstrap, CI; proper scoring rules; argmax vs sampling |
+| | 5. Анатомия decision-модели | 5 | 🔵 | State prefix, изолированные ветки, pointer readout по границам опций; packed vs rows |
+| | 6. Вероятности, калибровка, селекция | 4 | 🔵 | ECE/Brier/NLL, reliability diagram, coverage@error, AURC, confident errors, температура, OOF/grouped CV |
+| | 7. Инварианты и слабые места | 7 | 🔵 | Перестановка опций, изоляция, unknowable, длинный контекст, даты, галлюцинации vs уверенность |
+| | 8. Когда decision-модель не нужна | 4 | ⚪ | Генерация, CoT, огромные пространства метк, строгая логика; чек-лист выбора |
+| **II. Kev изнутри** | 9. Карта репозитория и поток данных | 6 | 🔵 | `record → encode → forward → pointer → answers`; `data/model/api/checkpoint` |
+| | 10. Токенизация, делимитеры, маски | 6 | 🔵 | `<|fim_prefix|>`, `user_tokens`, `branch_mask`, `fits`, `MAX_*` |
+| | 11. Модель, LoRA и pointer head | 6 | 🔵 | DeltaNet/attention, `lora_targets`, `PointerHead`, температура в `head.pt`, full-weight |
+| | 12. Чекпоинты, LoadOptions и бэкенды | 5 | 🔵 | LoRA vs full, `Meta`, `weights_sha256`, `KEV_*`, MLX, fused, CUDA graphs |
 | | 13. Serving | 6 | 🔵 | Один модельный поток, батчинг, prefix cache, маршруты, auth, лимиты |
-| | 14. Метрики и оценка | 6 | 🔵 | `kev.benchmark`, `rows.json/report.json`, paired bootstrap, `kev.calibrate`, `kev.compare` |
-| | 15. Research harness | 4 | ⚫ | Suites, `kev.experiment`, `kev.rounds`, регистрация, read-once |
-| **III. Практика** | 16. Установка и первый запуск | 5 | ⚪ | `uv sync`, CPU/Mac/CUDA, первый запрос, выбор размера |
+| | 14. Метрики и оценка | 5 | 🔵 | `kev.benchmark`, `rows.json/report.json`, paired bootstrap, `kev.calibrate`, `kev.compare` |
+| | 15. Research harness | 5 | ⚫ | Suites, `kev.experiment`, `kev.rounds`, регистрация, read-once |
+| **III. Практика с Kev** | 16. Установка и первый запуск | 7 | ⚪ | `uv sync`, CPU/Mac/CUDA, первый запрос, выбор размера |
 | | 17. HTTP API полностью | 6 | ⚪ | Все типы вопросов, structured state, criteria-объекты, ошибки, заголовки, батчинг, curl |
 | | 18. Python: SDK и прямой API | 6 | ⚪🔵 | `TypeSafeClient`, `httpx`, `Checkpoint.load`, `encode/probs`, `to_record/to_answers`, async |
 | | 19. Рецепты | 6 | ⚪ | Support triage, модерация, routing, Score-ранжирование, abstention, пороги автоматизации |
-| | 20. Шахматы: полный разбор | 10 | 🔵 | Ход как Choice, позиция как state, legal moves как опции, Score, game loop, валидация, турнир, ограничения |
-| | 21. Другие сложные кейсы | 6 | 🔵 | Длинные политики, tool routing, code review, multi-question дашборд, пакетная обработка |
+| | 20. Шахматы: decision-модель в игре | 5 | 🔵 | Ход как Choice, позиция как state, legal moves как опции, Score, game loop, валидация, турнир, ограничения |
+| | 21. Сложные кейсы | 6 | 🔵 | Длинные политики, tool routing, code review, multi-question дашборд, пакетная обработка |
 | | 22. Деплой и эксплуатация | 5 | 🔵 | FastAPI, Docker, GPU-sizing, Modal/`kev-deploy`, стоимость, наблюдаемость |
-| **IV. Дообучение** | 23. Данные | 6 | ⚪ | Record, qid, labels, none-of-the-above, permutation, distractors, soft targets |
-| | 24. Сбор датасета | 7 | ⚪ | CSV/JSONL, генерация учителем, split по state, контаминация, `plan_size`, аудит |
-| | 25. Delta-обучение | 6 | 🔵 | `--init_from`, lr, replay, epochs, batch/accum, dtype; логи и типичные ошибки |
-| | 26. Калибровка | 6 | 🔵 | Температура на dev, OOF, workload-калибровка, когда одна T не работает, запись T |
-| | 27. Оценка и статистика | 6 | 🔵 | Paired bootstrap, McNemar/размер выборки, guards, coverage/AURC, test-once |
-| | 28. Full-weight SFT | 6 | ⚫ | `--full_ft`, `MasterAdamW`, FSDP2, shared prefix, length sort, row budget, resume |
-| | 29. Продвинутые лоссы и negative results | 4 | ⚫ | Anchors, perm KL, RPS, soft targets; что уже пробовали и почему не повторять |
-| | 30. Сквозной проект | 7 | 🔵 | Свой workload: интервью → данные → обучение → калибровка → сравнение → деплой |
-| **V. Справочник** | 31. CLI | 3 | ⚪ | `train`, `benchmark`, `experiment`, `rounds`, `publish`, `serve`, `calibrate`, `compare` |
-| | 32. Env/config | 3 | ⚪ | `KEV_*`, `LoadOptions`, размеры, лимиты, дефолты |
-| | 33. Troubleshooting | 4 | ⚪ | OOM, dtype, MPS, MLX, fla, hub auth, битые partitions, медленный сервер |
-| | 34. Глоссарий | 3 | ⚪ | State, option, pointer head, temperature, flip rate, AURC, guard, delta |
-| **Приложения** | A. JSON-схемы API | 2 | ⚪ | Request/response, `permute`, `separate`, `/v1/models` |
-| | B. Таблица suites | 2 | ⚪ | Назначение, partitions, trainable/eval-only, приватные зеркала |
-| | C. Схема `head.pt` | 2 | 🔵 | `Meta`, температура, CV-отчёт, full-weight |
-| | D. Шпаргалка | 2 | ⚪ | Одна страница команд и решений |
+| **IV. Decision model с нуля** | 23. Проект: от задачи до датасета | 5 | ⚪ | Framing, state schema, вопросы, таксономия метк, split по state, утечки, baseline, критерии |
+| | 24. Минимальная decision-модель на PyTorch | 8 | 🔵 | Своя модель с random init: токенизация, эмбеддинги, границы вариантов, pointer head, CE, температура, инференс |
+| | 25. От игрушки к масштабу | 7 | 🔵 | Pretrained backbone, LoRA/full FT, batching, masks, mixed precision, три уровня масштаба, бюджет |
+| | 26. Данные: сбор, генерация, разметка | 7 | ⚪ | Record, positive/negative/none, permutation, distractors, contrastive-пары, учителя, контаминация, splits |
+| | 27. Обучение: лоссы, оптимизатор, мониторинг | 6 | 🔵 | CE, smoothing, Brier, focal, RPS, perm KL, anchor KL; AdamW, lr, batch, dtype, clipping, логи, early stopping |
+| | 28. Калибровка и оценка своей модели | 7 | 🔵 | Температура на dev, OOF, reliability, coverage/AURC, bootstrap, test-once, error и slice analysis |
+| | 29. Serving своей модели | 6 | 🔵 | Checkpoint format, `LoadOptions`, FastAPI, tokenization parity, batching, cache, quantization, health, versioning |
+| | 30. Сквозной проект: support triage | 8 | 🔵 | 5 вопросов, 2–5k тикетов, baseline, delta, калибровка, bootstrap, порог, деплой, мониторинг |
+| **V. Готовые модели** | 31. Decoder → decision model | 5 | ⚫ | Токенизатор и делимитеры, pointer head, LoRA/full FT, masks vs rows, loss, калибровка, serving |
+| | 32. Encoder → decision model | 5 | ⚫ | Bidirectional attention, cross-encoder vs packed vs bi-encoder, pointer над span'ами/`[CLS]`, contrastive, Laya |
+| | 33. Decoder, encoder или с нуля | 5 | 🔵 | Quality/latency/memory/cost/context/isolation, матрица решений, три сценария, рекомендация |
+| | 34. Дообучение Kev: данные и delta | 6 | 🔵 | Workload extraction, convert/split/`plan_size`, `--init_from`, lr/replay/holdout, benchmark, compare, ошибки |
+| | 35. Full-weight SFT и масштабирование | 6 | ⚫ | `--full_ft`, `MasterAdamW`, FSDP2, shared prefix, length sort, row budget, resume, память и стоимость |
+| | 36. SmolLM2 и nanoGPT: decoder в decision model | 4 | ⚫ | Маленький decoder, random init vs pretrained, pointer head, обучение на CPU, сравнение с Kev |
+| | 37. all-MiniLM и DistilBERT: encoder в decision model | 3 | ⚫ | Bidirectional encoder, cross-encoder на вариант, pooling, contrastive-пары, CPU serving, ограничения |
+| | 39. Продвинутые лоссы и negative results | 5 | ⚫ | Anchors, perm KL, RPS, soft targets; раунд 3; статусы идей; как ставить ablation |
+| | 40. Упаковка и запуск decision-модели в Ollama | 2 | ⚪ | Modelfile, `ollama create`, лимиты GGUF, локальный probe, команды |
+| **VI. Справочник** | 38. CLI | 5 | ⚪ | `train`, `benchmark`, `experiment`, `rounds`, `autoresearch`, `serve`, `publish`, `calibrate`, `compare`, `jev` |
+| | 41. Оценка, статистика и release | 6 | 🔵 | Paired bootstrap, размер выборки, guard'ы, test-once, release checklist, model card, claims, publish, rollback |
+| | 42. Переменные окружения и конфигурация | 5 | ⚪ | `KEV_*`, `LoadOptions`, размеры, лимиты, dtype/merge/backend/fused/graphs/cache, Modal, приоритет |
+| | 43. Troubleshooting | 7 | ⚪ | OOM, dtype, MPS, MLX, fla, CUDA graphs, hub auth, битые partitions, медленный сервер, NaN, resume, Ollama |
+| | 44. Глоссарий | 5 | ⚪ | State, option, pointer head, temperature, flip rate, AURC, guard, delta, full FT, GGUF |
+| **Приложения** | A. JSON-схемы API | 4 | ⚪ | Request/response, `permute`, `separate`, `/v1/models` |
+| | B. Таблица suites | 3 | ⚪ | Назначение, partitions, trainable/eval-only, приватные зеркала |
+| | C. Схема checkpoint | 3 | 🔵 | `head.pt`, `Meta`, температура, CV-отчёт, full-weight, что коммитить |
+| | D. Шпаргалка | 3 | ⚪ | Команды, переменные, решения и пороги на одной странице |
 | | E. Rounds и PLAN: как читать исследование | 4 | ⚫ | Регистрация, read-out, paired bootstrap, guards, test-once, архивный тег, как воспроизвести |
+| | F. Ollama: команды, Modelfile и рецепты | 4 | ⚪ | 14 имён, установка, `/v1/systemone`, `ollama create`, probe, GGUF, диагностика |
+| | G. Железо, память и стоимость | 5 | ⚪ | GPU/CPU memory table, latency, стоимость, sizing, квантизация |
 
-Итого: **204 страницы** (5 + 48 + 34 + 44 + 48 + 13 + 12). Практика (III–IV) — 92 стр., теория и внутренности
-(I–II) — 82 стр., справочник и приложения — 25 стр.
+Итого: **≈275 страниц** (3 + 43 + 39 + 41 + 54 + 41 + 28 + 26). Практика (III–IV) — 95 стр., теория и
+внутренности (I–II) — 82 стр., готовые модели (V) — 41 стр., справочник (VI) — 28 стр., приложения — 26 стр.
+Оценка по 124 154 словам текущей рукописи; финальная вёрстка уточнит число.
 
 ### Глава 2: каталог
 
@@ -149,7 +166,7 @@ ML-исследователем. Математика даётся обзорн�
 10. **Чего здесь нет.** Байесовские сети, MCMC, variational inference, measure theory — только упоминания и ссылки
     для дальнейшего чтения.
 
-Врезки в прикладных главах: KL/RPS в главе 29, bootstrap и мощность в 27, температура и OOF в 26, sampling в 20.
+Врезки в прикладных главах: KL/RPS в главе 39, bootstrap и мощность в 41, температура и OOF в 28, sampling в 20.
 
 ## 5. Практические артефакты
 
@@ -183,18 +200,22 @@ ML-исследователем. Математика даётся обзорн�
 ```
 book/
   PLAN.md                    # этот файл
+  AUTHORING.md               # контракт для авторов глав
   book.yaml                  # метаданные, порядок глав, версия
   src/
-    00-front.md
+    00-preface.md
     01-decision-models.md
     ...
-    33-glossary.md
-    appendix-e-rounds.md
+    44-glossary.md
+    appendix-a-api.md
+    ...
+    appendix-g-hardware.md
   code/
-    python/
+    python/                  # first_request, ollama_probe, decoder_decision, encoder_decision
     chess/
     finetune/
     serving/
+  data/                      # ollama-probe.json/.md
   assets/
     diagrams/*.dot           # Graphviz → SVG
     screenshots/
@@ -244,17 +265,18 @@ uv run --no-project --with pytest python -m pytest book/tests -q
 
 ## 10. GPU: когда и зачем
 
-**Сейчас GPU не нужен.** Части I–III, каркас, вёрстка, Tier A и Tier B на 0.8B пишутся и проверяются без него.
+**Для вёрстки и Tier A/B GPU не нужен.** Части I–III, каркас, вёрстка, Tier A и Tier B на 0.8B пишутся и
+проверяются без него.
 
-GPU понадобится, когда дойдём до **главы 25 (delta training)**. К этому моменту будет готово:
+GPU понадобится, когда дойдём до **главы 34 (delta-обучение Kev)**. К этому моменту будет готово:
 
-1. датасет и split (глава 24), скрипт обучения и ожидаемая схема `result.json`;
+1. датасет и split (главы 23 и 26), скрипт обучения и ожидаемая схема `result.json`;
 2. точная команда, `--init_from`, lr, replay, batch/accum, оценка времени и стоимости;
 3. список прогонов: обязательный — delta Kev-4B на support-workload (H100, ~15 мин, ~$1–3); опциональные —
-   full-weight 27B (8×H200) и serving benchmark (глава 22);
+   full-weight 27B (8×H200, глава 35) и serving benchmark (глава 22);
 4. чек-лист «что записать»: GPU, git-коммит, время, стоимость, `report.json`, `rows.json`, температура.
 
-Сигнал будет такой: «Нужен GPU: глава 25, H100, ~15 минут, бюджет ~$3». Тогда подключаешь GPU (Modal или локальный
+Сигнал будет такой: «Нужен GPU: глава 34, H100, ~15 минут, бюджет ~$3». Тогда подключаешь GPU (Modal или локальный
 CUDA), я запускаю, записываю результаты в книгу и продолжаю.
 
 Пока GPU нет — можно сделать всё остальное, включая шахматы на CPU (0.8B) и все примеры API.
@@ -264,13 +286,13 @@ CUDA), я запускаю, записываю результаты в книг�
 1. **Каркас и сборка** — `book/`, CSS, TOC, первая глава, PDF end-to-end; проверить кириллицу и шрифты.
 2. **Части I–II** — теория, вероятность, внутренности; диаграммы и глоссарий параллельно.
 3. **Часть III** — API, Python, рецепты, шахматы, деплой; Tier A и Tier B на 0.8B.
-4. **Часть IV** — данные и дообучение; здесь запрашивается GPU (глава 25), затем калибровка и сквозной проект.
-5. **Часть V и приложения** — справочники, troubleshooting, rounds/PLAN.
+4. **Часть IV** — данные и дообучение; здесь запрашивается GPU (глава 34), затем калибровка и сквозной проект.
+5. **Части V–VI и приложения** — готовые модели, справочники, troubleshooting, rounds/PLAN.
 6. **Редактура и вёрстка** — единый голос, ссылки, page count, финальный PDF.
 
 ## 12. Критерии готовности
 
-- PDF ≥ 100 страниц (ориентир 200–210), все ссылки живые, TOC и номера страниц корректны.
+- PDF ≥ 100 страниц (ориентир 270–280), все ссылки живые, TOC и номера страниц корректны.
 - Tier A зелёный; Tier B пройден на 0.8B; Tier C записан с провенансом.
 - Каждая глава имеет цель, примеры и упражнения; ни одного числа без источника.
 - Книга не дублирует README: README — быстрый старт, книга — обучение и понимание.
