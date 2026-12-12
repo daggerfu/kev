@@ -244,20 +244,10 @@ def cover_html(config: dict, version: str) -> str:
     cover_img = ROOT / "assets" / "cover-user.png"
     if not cover_img.exists():
         cover_img = ROOT / "assets" / "cover-decision-model.png"
-    img_tag = f'<img class="cover-figure" src="{cover_img.relative_to(ROOT).as_posix()}" alt="Cover" />' if cover_img.exists() else ''
+    img_tag = f'<img class="cover-only" src="{cover_img.relative_to(ROOT).as_posix()}" alt="Cover" />' if cover_img.exists() else ''
     return f"""
-<section class="cover">
-  <div class="cover-rule"></div>
-  <div class="cover-kicker">Практический учебник</div>
-  <h1>{html.escape(config["title"])}</h1>
-  <p class="cover-subtitle">{html.escape(config["subtitle"])}</p>
+<section class="cover cover-image-only">
   {img_tag}
-  <div class="cover-meta">
-    <div class="cover-author">{html.escape(config["author"])}</div>
-    <div>{html.escape(config["date"])}</div>
-    <div>{html.escape(config["edition"])}</div>
-    <div class="cover-version">{html.escape(version)}</div>
-  </div>
 </section>
 """
 

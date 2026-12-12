@@ -74,6 +74,23 @@ a {
   background: #ffffff;
   string-set: chapter "";
 }
+.cover.cover-image-only {
+  padding: 0;
+  margin: 0;
+  width: 210mm;
+  height: 297mm;
+  overflow: hidden;
+  background: #ffffff;
+}
+.cover-only {
+  width: 210mm;
+  height: 297mm;
+  object-fit: cover;
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
 
 .cover-rule {
   width: 18mm;
