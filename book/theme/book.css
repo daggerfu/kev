@@ -109,7 +109,15 @@ a {
   line-height: 1.35;
   color: #4b4b4b;
   max-width: 145mm;
-  margin: 0;
+  margin: 0 0 10mm 0;
+}
+
+.cover-figure {
+  width: 150mm;
+  max-width: 100%;
+  margin: 6mm 0 0 0;
+  border: 0.6pt solid #dbe4f0;
+  background: #f8fafc;
 }
 
 .cover-meta {
@@ -117,10 +125,12 @@ a {
   left: 26mm;
   bottom: 24mm;
   font-family: "Liberation Sans", sans-serif;
-  font-size: 9pt;
+  font-size: 9.5pt;
   line-height: 1.7;
-  color: #5b5b5b;
+  color: #4b5563;
 }
+.cover-author { font-weight: bold; color: #111827; font-size: 11pt; }
+.cover-version { margin-top: 2mm; font-size: 7.5pt; color: #6b7280; }
 
 /* ---- table of contents ---------------------------------------------------- */
 
@@ -325,17 +335,17 @@ code {
 }
 
 pre.code-block {
-  margin: 3.5mm 0 4.5mm;
-  padding: 3.2mm 4mm;
-  background: #f7f7f9;
-  border-left: 2.5pt solid #d0d0d6;
+  margin: 4mm 0 5mm;
+  padding: 3.5mm 4mm;
+  background: #fbfbfd;
+  border: 0.6pt solid #d8dbe2;
+  border-left: 3pt solid #3b82f6;
   font-family: "Liberation Mono", "DejaVu Sans Mono", monospace;
-  font-size: 8.1pt;
-  line-height: 1.42;
+  font-size: 7.6pt;
+  line-height: 1.45;
   white-space: pre-wrap;
-  overflow-wrap: break-word;
-  /* Long listings may split across pages; short ones stay whole because
-     there is always room for a few more lines. */
+  overflow-wrap: anywhere;
+  word-break: break-word;
   break-inside: auto;
   orphans: 4;
   widows: 4;
@@ -385,3 +395,16 @@ hr {
 .figure { margin: 1em 0; break-inside: avoid; }
 .figure-caption { font-family: "Liberation Sans", sans-serif; font-size: 8.8pt; color: #555; margin-top: 0.35em; }
 pre.code-block { margin: 0.7em 0 1em; padding: 0.7em 0.8em; background: #f6f8fa; border: 1px solid #e3e6eb; font-family: "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 8.5pt; line-height: 1.4; overflow-wrap: break-word; white-space: pre-wrap; }
+
+/* ---- figures/formulas ---------------------------------------------------- */
+.figure { margin: 4mm 0 5mm; break-inside: avoid; }
+.figure img { width: 100%; max-width: 165mm; height: auto; border: 0.5pt solid #dbe1ea; background: #fff; }
+.figure-caption { font-family: "Liberation Sans", sans-serif; font-size: 8.4pt; color: #4b5563; margin-top: 1.5mm; line-height: 1.4; }
+.formula { margin: 4mm 0 4.5mm; padding: 2.5mm 3mm; background: #f8fafc; border: 0.5pt solid #dbe3ee; break-inside: avoid; }
+.formula-title { font-family: "Liberation Sans", sans-serif; font-size: 8.5pt; font-weight: bold; color: #1e3a8a; margin-bottom: 2mm; }
+.formula-display { text-align: center; }
+.math-display-img { max-width: 160mm; height: auto; display: block; margin: 1mm auto; }
+.math-inline-img { height: 1.1em; vertical-align: -0.2em; }
+.formula-note { font-size: 9pt; color: #374151; margin-top: 2mm; }
+.formula-note p { margin: 0; }
+img { max-width: 100%; }

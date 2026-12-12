@@ -14,6 +14,7 @@ they are written; the TOC, running headers and page numbers are generated.
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import subprocess
@@ -27,6 +28,14 @@ from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
 from weasyprint import CSS, HTML
+
+try:
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    HAS_MPL = True
+except Exception:
+    HAS_MPL = False
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "out"
@@ -80,22 +89,65 @@ def include_markdown(match: re.Match[str]) -> str:
     return path.read_text(encoding="utf-8").rstrip("\n")
 
 
+FORMULA_DIR = OUT / "formulas"
+
+
+def _formula_png(formula: str, display: bool) -> str | None:
+    if not HAS_MPL:
+        return None
+    FORMULA_DIR.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1((("d" if display else "i") + "\n" + formula).encode("utf-8")).hexdigest()[:16]
+    path = FORMULA_DIR / f"{key}.png"
+    if not path.exists():
+        fig = plt.figure(figsize=(8.2, 0.8) if display else (2.2, 0.35), dpi=220)
+        fig.patch.set_alpha(0.0)
+        # mathtext expects $...$; keep formula body as-is.
+        expr = f"${formula}$"
+        try:
+            if display:
+                fig.text(0.5, 0.5, expr, ha='center', va='center', fontsize=12)
+            else:
+                fig.text(0.01, 0.5, expr, ha='left', va='center', fontsize=10)
+            fig.savefig(path, transparent=True, bbox_inches='tight', pad_inches=0.04)
+        except Exception:
+            plt.close(fig)
+            return None
+        finally:
+            plt.close(fig)
+    return f"formulas/{path.name}"
+
+
+def _formula_html(formula: str, display: bool) -> str:
+    src = _formula_png(formula, display)
+    latex_attr = html.escape(formula, quote=True)
+    if src:
+        cls = "math-display-img" if display else "math-inline-img"
+        alt = html.escape(formula)
+        tag = f'<img class="{cls}" src="{src}" alt="{alt}" data-latex="{latex_attr}" />'
+        if display:
+            return f'<div class="formula formula-display">{tag}</div>'
+        return tag
+    # fallback: readable preformatted LaTeX
+    safe = html.escape(formula)
+    if display:
+        return f'<div class="formula formula-display"><pre class="math" data-latex="{latex_attr}">{safe}</pre></div>'
+    return f'<code class="math-inline" data-latex="{latex_attr}">{safe}</code>'
+
+
 def _formula_card(match: re.Match[str]) -> str:
-    kind = match.group(1).strip().lower()
-    title = html.escape(match.group(2).strip())
-    body = match.group(3).strip()
-    # split optional caption/notes after a line starting with 'Note:' or '---'
+    title = html.escape(match.group(1).strip())
+    body = match.group(2).strip()
     note = ""
     m = re.split(r"\n\s*(?:Note:|Примечание:)\s*", body, maxsplit=1)
     formula = m[0].strip()
     if len(m) > 1:
         note = m[1].strip()
-    formula_html = html.escape(formula)
     note_html = f'<div class="formula-note">{render_markdown(note)}</div>' if note else ''
+    formula_html = _formula_html(formula, display=True)
     return (
-        f'<div class="formula formula-{kind}">'
+        f'<div class="formula formula-card">'
         f'<div class="formula-title">{title}</div>'
-        f'<pre class="math" data-latex="{html.escape(formula, quote=True)}">{formula_html}</pre>'
+        f'{formula_html}'
         f'{note_html}</div>'
     )
 
@@ -103,21 +155,17 @@ def _formula_card(match: re.Match[str]) -> str:
 def preprocess_formulas(text: str) -> str:
     # Explicit formula cards: :::formula Title ... :::
     def repl_card(m: re.Match[str]) -> str:
-        title = m.group(1).strip()
-        body = m.group(2).strip()
-        return _formula_card(type('M', (), {'group': lambda self, i: ['formula', title, body][i-1]})())
+        return _formula_card(m)
     text = re.sub(r"(?ms)^:::formula\s+(.+?)\n(.*?)\n:::\s*$", repl_card, text)
 
-    # Display math $$...$$ -> readable static block (PDF-safe fallback; LaTeX kept in data-latex)
+    # Display math $$...$$
     def repl_display(m: re.Match[str]) -> str:
-        formula = m.group(1).strip()
-        return f'<div class="formula formula-display"><pre class="math" data-latex="{html.escape(formula, quote=True)}">{html.escape(formula)}</pre></div>'
+        return _formula_html(m.group(1).strip(), display=True)
     text = re.sub(r"(?ms)^\$\$\s*(.+?)\s*\$\$\s*$", repl_display, text)
 
-    # Inline math $...$ (simple, avoid $$ and currency-like cases)
+    # Inline math $...$
     def repl_inline(m: re.Match[str]) -> str:
-        formula = m.group(1).strip()
-        return f'<code class="math-inline" data-latex="{html.escape(formula, quote=True)}">{html.escape(formula)}</code>'
+        return _formula_html(m.group(1).strip(), display=False)
     text = re.sub(r"(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)", repl_inline, text)
     return text
 
@@ -193,14 +241,17 @@ def build_version() -> str:
 
 
 def cover_html(config: dict, version: str) -> str:
+    cover_img = ROOT / "assets" / "cover-decision-model.png"
+    img_tag = f'<img class="cover-figure" src="assets/cover-decision-model.png" alt="Decision model diagram" />' if cover_img.exists() else ''
     return f"""
 <section class="cover">
   <div class="cover-rule"></div>
   <div class="cover-kicker">Практический учебник</div>
   <h1>{html.escape(config["title"])}</h1>
   <p class="cover-subtitle">{html.escape(config["subtitle"])}</p>
+  {img_tag}
   <div class="cover-meta">
-    <div>{html.escape(config["author"])}</div>
+    <div class="cover-author">{html.escape(config["author"])}</div>
     <div>{html.escape(config["date"])}</div>
     <div>{html.escape(config["edition"])}</div>
     <div class="cover-version">{html.escape(version)}</div>

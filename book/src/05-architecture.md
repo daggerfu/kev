@@ -71,6 +71,9 @@ opt:  [-1,-1,-1,-1, -1,-1,-1,  0,  0,  0,  1,  1,  1, -2, -1,-1,-1,  0,  0,  0, 
 
 ## 5.3 Как устроено causal masking
 
+<div class="figure"><img src="assets/block-causal-mask.png" alt="Block causal mask"/><div class="figure-caption">Рисунок 5.1. Упрощённая block-causal mask: зелёное — внимание разрешено, красное — запрещено. Ветки вопросов видят общий state, но не видят друг друга.</div></div>
+
+
 Чтобы понять mask в decision-модели, полезно начать с обычного языкового моделирования.
 
 ### Обычное LM causal mask
