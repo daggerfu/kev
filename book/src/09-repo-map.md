@@ -20,6 +20,9 @@
 
 ## 9.1 Один запрос, восемь шагов
 
+<div class="figure"><img src="assets/kev-pipeline.png" alt="Kev pipeline"/><div class="figure-caption">Рисунок 9.1. Общий путь данных в Kev: record → encode/mask → backbone → pointer head → вероятности и ответ.</div></div>
+
+
 Контракт System One задаёт вход и выход. Внутри Kev путь выглядит так:
 
 ```text

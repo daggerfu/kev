@@ -1,6 +1,6 @@
 title: "Kev и decision models"
 subtitle: "Практический учебник: от первого запроса до собственной decision-модели"
-author: "Jared Palmer"
+author: "Куликов Александр"
 date: "10 декабря 2026"
 edition: "Черновик: полная рукопись"
 lang: "ru"
@@ -113,7 +113,7 @@ parts:
         title: "Serving своей модели"
       - file: "src/30-end-to-end.md"
         number: "30"
-        title: "Сквозной проект: support triage"
+        title: "Сквозной проект: logistics exception triage"
 
   - name: "V. Готовые модели"
     chapters:
@@ -138,18 +138,18 @@ parts:
       - file: "src/37-minilm-distilbert.md"
         number: "37"
         title: "all-MiniLM и DistilBERT: encoder в decision model"
+
+  - name: "VI. Эксплуатация и справочник"
+    chapters:
+      - file: "src/38-cli.md"
+        number: "38"
+        title: "CLI"
       - file: "src/39-advanced-losses.md"
         number: "39"
         title: "Продвинутые лоссы и negative results"
       - file: "src/40-ollama-packaging.md"
         number: "40"
         title: "Упаковка и запуск decision-модели в Ollama"
-
-  - name: "VI. Справочник"
-    chapters:
-      - file: "src/38-cli.md"
-        number: "38"
-        title: "CLI"
       - file: "src/41-release.md"
         number: "41"
         title: "Оценка, статистика и release"
@@ -162,6 +162,41 @@ parts:
       - file: "src/44-glossary.md"
         number: "44"
         title: "Глоссарий"
+
+  - name: "VII. Архитектуры и код"
+    chapters:
+      - file: "src/45-rl-intro.md"
+        number: "45"
+        title: "Обучение с подкреплением: введение для decision-моделей"
+      - file: "src/46-qwen35.md"
+        number: "46"
+        title: "Qwen 3.5: устройство backbone для Kev"
+      - file: "src/47-deltanet.md"
+        number: "47"
+        title: "Рекуррентные сети, linear attention и DeltaNet"
+      - file: "src/48-kev-code.md"
+        number: "48"
+        title: "Kev: устройство decision-модели в коде"
+      - file: "src/49-tev-architecture.md"
+        number: "49"
+        title: "Tev: архитектура и продуктовая модель"
+      - file: "src/50-tev-code.md"
+        number: "50"
+        title: "Tev: устройство кода и обучение"
+      - file: "src/51-laya-architecture.md"
+        number: "51"
+        title: "Laya: архитектура encoder decision model"
+      - file: "src/52-laya-code.md"
+        number: "52"
+        title: "Laya: устройство кода, fast path и интеграция"
+      - file: "src/53-open-llms.md"
+        number: "53"
+        title: "Открытость LLM: веса, код, данные и воспроизводимость"
+
+      - file: "src/54-open-encoders.md"
+        number: "54"
+        title: "Открытые энкодеры: BERT-style модели и полный разбор"
+
 
   - name: "Приложения"
     chapters:
@@ -193,3 +228,8 @@ parts:
         number: "G"
         kicker: "Приложение G"
         title: "Железо, память и стоимость"
+
+      - file: "src/appendix-h-references.md"
+        number: "H"
+        kicker: "Приложение H"
+        title: "Источники и provenance"

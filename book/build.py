@@ -14,9 +14,12 @@ they are written; the TOC, running headers and page numbers are generated.
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import re
+import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -25,6 +28,14 @@ from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
 from weasyprint import CSS, HTML
+
+try:
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    HAS_MPL = True
+except Exception:
+    HAS_MPL = False
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "out"
@@ -78,12 +89,126 @@ def include_markdown(match: re.Match[str]) -> str:
     return path.read_text(encoding="utf-8").rstrip("\n")
 
 
+FORMULA_DIR = OUT / "formulas"
+
+
+def _formula_png(formula: str, display: bool) -> str | None:
+    if not HAS_MPL:
+        return None
+    FORMULA_DIR.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1((("d" if display else "i") + "\n" + formula).encode("utf-8")).hexdigest()[:16]
+    path = FORMULA_DIR / f"{key}.png"
+    if not path.exists():
+        fig = plt.figure(figsize=(8.2, 0.8) if display else (2.2, 0.35), dpi=220)
+        fig.patch.set_alpha(0.0)
+        # mathtext expects $...$; keep formula body as-is.
+        expr = f"${formula}$"
+        try:
+            if display:
+                fig.text(0.5, 0.5, expr, ha='center', va='center', fontsize=12)
+            else:
+                fig.text(0.01, 0.5, expr, ha='left', va='center', fontsize=10)
+            fig.savefig(path, transparent=True, bbox_inches='tight', pad_inches=0.04)
+        except Exception:
+            plt.close(fig)
+            return None
+        finally:
+            plt.close(fig)
+    return f"formulas/{path.name}"
+
+
+def _formula_html(formula: str, display: bool) -> str:
+    src = _formula_png(formula, display)
+    latex_attr = html.escape(formula, quote=True)
+    if src:
+        cls = "math-display-img" if display else "math-inline-img"
+        alt = html.escape(formula)
+        tag = f'<img class="{cls}" src="{src}" alt="{alt}" data-latex="{latex_attr}" />'
+        if display:
+            return f'<div class="formula formula-display">{tag}</div>'
+        return tag
+    # fallback: readable preformatted LaTeX
+    safe = html.escape(formula)
+    if display:
+        return f'<div class="formula formula-display"><pre class="math" data-latex="{latex_attr}">{safe}</pre></div>'
+    return f'<code class="math-inline" data-latex="{latex_attr}">{safe}</code>'
+
+
+def _formula_card(match: re.Match[str]) -> str:
+    title = html.escape(match.group(1).strip())
+    body = match.group(2).strip()
+    note = ""
+    m = re.split(r"\n\s*(?:Note:|Примечание:)\s*", body, maxsplit=1)
+    formula = m[0].strip()
+    if len(m) > 1:
+        note = m[1].strip()
+    note_html = f'<div class="formula-note">{render_markdown(note)}</div>' if note else ''
+    formula_html = _formula_html(formula, display=True)
+    return (
+        f'<div class="formula formula-card">'
+        f'<div class="formula-title">{title}</div>'
+        f'{formula_html}'
+        f'{note_html}</div>'
+    )
+
+
+def preprocess_formulas(text: str) -> str:
+    # Explicit formula cards: :::formula Title ... :::
+    def repl_card(m: re.Match[str]) -> str:
+        return _formula_card(m)
+    text = re.sub(r"(?ms)^:::formula\s+(.+?)\n(.*?)\n:::\s*$", repl_card, text)
+
+    # Display math $$...$$
+    def repl_display(m: re.Match[str]) -> str:
+        return _formula_html(m.group(1).strip(), display=True)
+    text = re.sub(r"(?ms)^\$\$\s*(.+?)\s*\$\$\s*$", repl_display, text)
+
+    # Inline math $...$
+    def repl_inline(m: re.Match[str]) -> str:
+        return _formula_html(m.group(1).strip(), display=False)
+    text = re.sub(r"(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)", repl_inline, text)
+    return text
+
+
+def _lang_label(lang: str) -> str:
+    lang = (lang or 'text').strip().lower()
+    labels = {
+        'json': 'JSON', 'python': 'Python', 'py': 'Python', 'bash': 'Bash', 'sh': 'Bash',
+        'text': 'Text', 'txt': 'Text', 'yaml': 'YAML', 'yml': 'YAML', 'toml': 'TOML',
+        'javascript': 'JavaScript', 'js': 'JavaScript', 'ts': 'TypeScript', 'tsx': 'TSX',
+        'html': 'HTML', 'css': 'CSS', 'sql': 'SQL', 'markdown': 'Markdown', 'md': 'Markdown',
+    }
+    return labels.get(lang, lang.upper() if len(lang) <= 4 else lang.capitalize())
+
+
+def _fence_renderer(tokens, idx, options, env):
+    token = tokens[idx]
+    info = (token.info or '').strip()
+    lang = (info.split() or ['text'])[0].lower()
+    code = token.content.rstrip('\n')
+    try:
+        lexer = get_lexer_by_name(lang, stripall=False)
+    except Exception:
+        lexer = TextLexer(stripall=False)
+    body = highlight(code, lexer, HtmlFormatter(nowrap=True))
+    label = _lang_label(lang)
+    cls = f"code-block language-{html.escape(lang)}"
+    return (
+        f'<div class="code-wrap">'
+        f'<div class="code-lang">{html.escape(label)}</div>'
+        f'<pre class="{cls}"><code>{body}</code></pre>'
+        f'</div>'
+    )
+
+
 def render_markdown(text: str) -> str:
     text = re.sub(r"<!--\s*snippet:\s*([^\s]+)\s*-->", include_markdown, text)
     text = re.sub(r"<!--\s*include:\s*([^\s]+)\s*-->", include_code, text)
+    text = preprocess_formulas(text)
     md = MarkdownIt("commonmark", {"html": True, "typographer": True})
     md.enable("table")
     md.enable("strikethrough")
+    md.add_render_rule("fence", _fence_renderer)
     return md.render(text)
 
 
@@ -132,18 +257,29 @@ def toc_html(parts: list[dict]) -> str:
     return '<table class="toc-table">' + "".join(rows) + "</table>"
 
 
-def cover_html(config: dict) -> str:
+def _git_short() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT.parent, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "nogit"
+
+
+def build_version() -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return f"build {ts} · git {_git_short()}"
+
+
+def cover_html(config: dict, version: str) -> str:
+    cover_img = ROOT / "assets" / "cover-user.png"
+    if not cover_img.exists():
+        cover_img = ROOT / "assets" / "cover-decision-model.png"
+    img_tag = f'<img class="cover-only" src="{cover_img.relative_to(ROOT).as_posix()}" alt="Cover" />' if cover_img.exists() else ''
     return f"""
-<section class="cover">
-  <div class="cover-rule"></div>
-  <div class="cover-kicker">Практический учебник</div>
-  <h1>{html.escape(config["title"])}</h1>
-  <p class="cover-subtitle">{html.escape(config["subtitle"])}</p>
-  <div class="cover-meta">
-    <div>{html.escape(config["author"])}</div>
-    <div>{html.escape(config["date"])}</div>
-    <div>{html.escape(config["edition"])}</div>
-  </div>
+<section class="cover cover-image-only">
+  {img_tag}
 </section>
 """
 
@@ -159,6 +295,7 @@ def part_page_html(part: dict) -> str:
 
 def build() -> Path:
     config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    version = build_version()
     parts = config["parts"]
     rendered_parts: list[tuple[dict, str]] = []
     toc_parts: list[dict] = []
@@ -185,7 +322,7 @@ def build() -> Path:
 
     pygments_css = HtmlFormatter(style="friendly").get_style_defs(".code-block")
     css = (ROOT / "theme" / "book.css").read_text(encoding="utf-8") + "\n" + pygments_css
-    body = cover_html(config)
+    body = cover_html(config, version)
     body += f'<section class="toc"><div class="toc-kicker">Содержание</div>{toc_html(toc_parts)}</section>'
     for part, chapter_html in rendered_parts:
         body += part_page_html(part)
@@ -205,7 +342,25 @@ def build() -> Path:
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "kev-book.html").write_text(document, encoding="utf-8")
     pdf = OUT / "kev-book.pdf"
-    HTML(string=document, base_url=str(ROOT)).write_pdf(pdf, stylesheets=[CSS(string=css)])
+    HTML(string=document, base_url=str(ROOT)).write_pdf(
+        pdf,
+        stylesheets=[CSS(string=css)],
+        custom_metadata=True,
+    )
+    # Set PDF metadata including build version when pikepdf is available.
+    try:
+        import pikepdf
+        with pikepdf.open(pdf, allow_overwriting_input=True) as doc:
+            with doc.open_metadata() as meta:
+                meta["dc:title"] = config["title"]
+                meta["dc:creator"] = [config.get("author", "")]
+                meta["dc:description"] = config.get("subtitle", "")
+                meta["pdf:Producer"] = f"Kev book build ({version})"
+                meta["xmp:CreatorTool"] = f"book/build.py ({version})"
+            doc.save(pdf)
+    except Exception:
+        pass
+    return pdf
     return pdf
 
 

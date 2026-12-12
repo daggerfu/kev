@@ -4,7 +4,7 @@
 
 Эта глава разделяет два случая. Первый — вы используете уже готовую GGUF decision-модель, совместимую с Ollama runtime (как `kev`, `laya`, `tev1`, `d1` в каталоге). Второй — вы обучили собственную encoder/decoder decision-модель в PyTorch и вам нужен практический путь до локального запуска.
 
-## 39.1 Как выглядит decision-модель в Ollama
+## 40.1 Как выглядит decision-модель в Ollama
 
 Проверьте локальный каталог:
 
@@ -26,7 +26,7 @@ PARAMETER num_ctx 8192
 
 Это реальная форма, которую Ollama показывает для локальных GGUF decision-моделей: `FROM` указывает на blob/файл, `TEMPLATE` задаёт шаблон, `PARAMETER num_ctx` ограничивает контекст. Лицензия и дополнительные параметры могут быть добавлены ниже.
 
-## 39.2 Запуск через `/v1/systemone`
+## 40.2 Запуск через `/v1/systemone`
 
 Decision-модели Ollama вызываются через System One API:
 
@@ -78,7 +78,7 @@ curl -s http://127.0.0.1:11434/v1/systemone \
 
 Это тот же контракт, который используется в Kev. Разница в runtime и упаковке модели, а не в форме запроса.
 
-## 39.3 Создание модели через Modelfile
+## 40.3 Создание модели через Modelfile
 
 Если у вас есть GGUF-файл модели, Modelfile создаёт локальную Ollama-модель:
 
@@ -107,7 +107,7 @@ ollama cp my-decision my-decision:backup     # копия/тег
 
 > **Ловушка.** `ollama create` упаковывает модель для Ollama runtime, но не превращает произвольный PyTorch checkpoint в decision-модель. Для кастомной pointer-head модели нужен runtime, который понимает этот head (Kev server) или экспорт в формат, который понимает Ollama.
 
-## 39.4 Путь для собственной PyTorch-модели
+## 40.4 Путь для собственной PyTorch-модели
 
 У собственной модели из глав 24/31/32/36/37 обычно есть PyTorch-веса (`.pt`/`.safetensors`), код forward и pointer head. Практический путь такой.
 
@@ -181,7 +181,7 @@ uv run --extra serve python -m kev.serve --run runs/my-model/checkpoint --port 8
 
 Это даёт тот же `/v1/systemone`, batch/graph/cache поведение Kev и корректную загрузку `PointerHead`.
 
-## 39.5 Минимальный чек-лист упаковки
+## 40.5 Минимальный чек-лист упаковки
 
 Перед тем как отдавать модель пользователю, проверьте:
 
@@ -201,7 +201,7 @@ curl -s http://127.0.0.1:11434/v1/systemone \
   -d '{"model":"my-decision","state":"The app crashes after login.","questions":{"bug":{"type":"noul","instructions":"Is this a bug report?"},"severity":{"type":"score","instructions":"How severe is it?","criteria":["low","medium","high"]},"team":{"type":"choice","instructions":"Which team?","criteria":{"frontend":"UI","backend":"API","auth":"Login"}}}}'
 ```
 
-## 39.6 Что выбрать на практике
+## 40.6 Что выбрать на практике
 
 | Ситуация | Рекомендация |
 |---|---|
@@ -211,54 +211,6 @@ curl -s http://127.0.0.1:11434/v1/systemone \
 | Нужна максимальная совместимость с клиентами | держите System One контракт неизменным |
 
 Главная мысль: Ollama — удобная оболочка доставки, но контракт решения важнее оболочки. Если модель не отдаёт стабильный System One ответ, она ещё не упакована как decision model — она просто где-то запущена.
-
-## 40.7 Диагностика и границы
-
-Если модель «не работает» в Ollama, проблема обычно не в весах, а в контракте или лимитах.
-
-| Симптом | Что проверить | Команда |
-|---|---|---|
-| `/v1/systemone` возвращает ошибку формата | Модель вообще decision-capable? | `curl -s http://127.0.0.1:11434/api/show -d '{"model":"my-decision"}'` |
-| Модель выбрана, но ответ мусорный/нестабильный | Совпадает ли `TEMPLATE` и формат prompt с тем, что ожидал runtime | `ollama show my-decision --modelfile` |
-| Длинный `state` даёт плохой ответ | Не обрезается ли контекст | увеличьте `PARAMETER num_ctx`, но не выше реального лимита модели |
-| После создания модели старая версия всё ещё в памяти | Загружен старый runner | `ollama ps`, затем `ollama stop my-decision` |
-| Нужно понять реальную скорость | Не смотрите только на первый запрос: он включает загрузку | второй запрос после прогрева; `ollama ps` показывает `processor`/память |
-
-Проверка capability и загруженного состояния:
-
-```bash
-# capability decision должна быть у модели
-curl -s http://127.0.0.1:11434/api/show -d '{"model":"laya"}' \
-  | python -m json.tool | rg -n "decision|context|vision|family"
-
-# какая модель реально сидит в памяти
-ollama ps
-```
-
-Границы, которые важно проговорить заранее:
-
-- GGUF/`ollama create` решают доставку и локальный запуск. Они не решают обучение, калибровку и не добавляют pointer head сами.
-- Для кастомной архитектуры (своя голова, свой чекпоинт) самый честный путь — собственный `/v1/systemone` сервис. Это тот же контракт, но ваш runtime.
-- `num_ctx` в Modelfile — это лимит runtime. Если модель обучалась на 512 токенах (как Laya), больший `num_ctx` не даст качества на длинном входе.
-- Для vision decision-моделей нужны и веса модели, и projector; копируйте эталонный Modelfile через `ollama show <model> --modelfile`, а не собирайте его наугад.
-- Первый запрос после `ollama run/create` часто включает загрузку модели в память. Для замера latency используйте прогретый второй/третий запрос (так делает и `book/code/python/ollama_probe.py`).
-
-Если нужен быстрый локальный A/B перед упаковкой, держите два тега:
-
-```bash
-ollama cp my-decision my-decision:v1
-# пересобрали модель
-ollama create my-decision -f Modelfile
-# smoke test не прошёл — вернуть старую
-ollama cp my-decision:v1 my-decision
-```
-
-Это простой rollback без изменения клиентского кода: клиенты продолжают обращаться к имени `my-decision`.
-
-## Что запомнить
-
-Ollama упаковывает совместимую GGUF decision-модель в локальный runtime, но не превращает произвольный PyTorch-чекпоинт в System One модель. Для готовых GGUF достаточно `Modelfile` + `ollama create`; для Kev-чекпоинта используйте `python -m kev.serve`; для собственной PyTorch-головы — HTTP `/v1/systemone`. Проверяйте `decision` capability, `num_ctx`, прогретую latency и rollback-тег перед тем, как менять имя модели, на которое смотрят клиенты.
-
 
 ## 40.7 Диагностика и границы
 

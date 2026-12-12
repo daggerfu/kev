@@ -18,46 +18,47 @@
 
 Порог — не одно число на всё. У Choice это `confidence`, у Noul — `p(true)`, у Score — распределение по уровням. Смешивать их нельзя: `confidence = 0.9` для Choice с тремя вариантами и `noul = 0.9` — разные события.
 
-## 19.2 Support triage
+## 19.2 SRE incident routing
 
-Самый частый случай: тикет нужно разметить по команде, тону и срочности. Один state, три вопроса.
+Частый production-кейс: алерт нужно разметить по команде, признаку влияния на клиентов и срочности. Один state, три вопроса.
 
 ```json
 {
   "state": {
-    "subject": "Charged twice for order #4821",
-    "body": "I was billed twice this month. I need this fixed today.",
-    "customer": {"plan": "pro", "tenure_months": 14},
-    "channel": "email"
+    "service": "checkout-api",
+    "alert": "5xx rate > 7% for 5 minutes",
+    "deploy": "checkout-api 2.14.0 deployed 8 minutes ago",
+    "region": "eu-west",
+    "customer_reports": 12
   },
   "questions": {
     "team": {
       "type": "choice",
-      "instructions": "Which team should handle this ticket?",
+      "instructions": "Which team should own the incident first?",
       "criteria": {
-        "billing": "Payments, invoices, refunds",
-        "shipping": "Delivery, tracking, lost parcels",
-        "access": "Login, password, permissions",
-        "technical": "Bugs and product errors"
+        "sre": "Infrastructure, deploy, availability, paging",
+        "backend": "Application bugs and regressions",
+        "payments": "Payment provider or charge flow failures",
+        "data": "Data pipeline, ETL, stale analytics"
       }
     },
-    "angry": {
+    "customer_impact": {
       "type": "noul",
-      "instructions": "Is the customer visibly upset?",
-      "criteria": {"false": "calm or neutral", "true": "frustrated or angry"}
+      "instructions": "Is there confirmed customer impact?",
+      "criteria": {"false": "internal signal only", "true": "customers are affected now"}
     },
-    "priority": {
+    "urgency": {
       "type": "score",
-      "instructions": "How urgent is this ticket?",
-      "criteria": ["can wait", "this week", "today"]
+      "instructions": "How urgent is the incident?",
+      "criteria": ["can wait", "this shift", "page now"]
     }
   }
 }
 ```
 
-Порог: `team` автоматически, если `confidence >= 0.8`; иначе — человек. `priority >= 2` и `angry >= 0.7` поднимают тикет в очередь, но не меняют маршрут. `team` и `priority` не должны противоречить друг другу: если `team = shipping`, а `priority = today`, это нормально; если `team = billing`, а текст про логин — проверьте state.
+Порог: `team` автоматически, если `confidence >= 0.8`; иначе — on-call дежурный. `urgency == "page now"` и `customer_impact == true` поднимают инцидент в paging, но не меняют owner-команду автоматически. `team` и `urgency` не должны противоречить данным state: если ошибка после деплоя, `sre/backend` вероятнее, чем `data`.
 
-Отказы: два тикета в одном (`billing` и `access`), сарказм, отрицание («не злюсь, но...»), длинный тред с цитатами. Evaluation: accuracy по каждой оси отдельно, `confidence`-взвешенная покрытие при 5% ошибок, матрица ошибок `team × true`.
+Отказы: один алерт с несколькими причинами (деплой + платёжный провайдер), шумный мониторинг, дублирующие алерты, неполный state без deploy/region. Evaluation: accuracy по каждой оси отдельно, coverage при бюджете ошибок по paging-решениям, матрица ошибок `team × true`.
 
 ## 19.3 Moderation policy
 
@@ -86,22 +87,22 @@
 
 Порог: автоматическое удаление только при `violates >= 0.95` и `policy != none`; всё остальное — человек. Ложное удаление дороже пропуска в большинстве доменов, поэтому порог асимметричен. Evaluation: precision/recall по каждому классу, отдельно цена ложных срабатываний.
 
-## 19.4 Routing инструментов
+## 19.4 Routing инструментов (agent tool choice)
 
 Агент выбирает один инструмент из закрытого списка. Это Choice, где критерии — инструменты, а state — задача и доступные аргументы.
 
 ```json
 {
-  "state": {"request": "Find the latest invoice for acme.com", "tools": ["search_docs", "sql", "send_email", "refund"]},
+  "state": {"request": "Check whether checkout-api was deployed in the last hour and notify on-call", "tools": ["search_runbook", "sql_logs", "send_page", "rollback_deploy"]},
   "questions": {
     "tool": {
       "type": "choice",
       "instructions": "Which tool should run next?",
       "criteria": {
-        "search_docs": "Search the document index",
-        "sql": "Query the billing database",
-        "send_email": "Send a message to the customer",
-        "refund": "Issue a refund",
+        "search_runbook": "Search runbooks and incident docs",
+        "sql_logs": "Query logs/metrics store",
+        "send_page": "Page the on-call engineer",
+        "rollback_deploy": "Roll back the current deployment",
         "none": "No tool is appropriate"
       }
     }
@@ -109,7 +110,7 @@
 }
 ```
 
-Правила: инструменты с побочными эффектами (`refund`, `send_email`) не запускаются по одному confidence; нужен policy-слой. `none` обязателен: без него модель выберет ближайший инструмент даже когда ни один не подходит. Evaluation: точность выбора, доля `none`, стоимость ошибочного вызова.
+Правила: инструменты с побочными эффектами (`rollback_deploy`, `send_page`) не запускаются по одному confidence; нужен policy-слой. `none` обязателен: без него модель выберет ближайший инструмент даже когда ни один не подходит. Evaluation: точность выбора, доля `none`, стоимость ошибочного вызова (особенно для side-effect tools).
 
 ## 19.5 Извлечение поля как Choice
 
