@@ -1,0 +1,375 @@
+Ollama --- самый короткий путь от «хочу попробовать decision-модель» до работающего HTTP-запроса. Одна команда скачивает веса, один endpoint отвечает на \texttt{/v1/systemone}. Но у этого пути есть две ловушки: тег в каталоге и имя модели в API --- не одно и то же, а размер файла и резидентная память расходятся в разы. Это приложение собирает каталог, команды, Modelfile и замер в одном месте.
+
+Каталог меняется. Всё ниже --- снимок на 10 декабря 2026, Ollama 0.40.21, машина с NVIDIA Tesla T4 15 ГБ и 12 ГБ RAM. Числа, снятые на этой машине, помечены как локальный замер; числа из карточек вендоров --- как опубликованные. Перед покупкой железа и перед выбором тега проверяйте \texttt{ollama\ list} и \texttt{ollama\ show} на своей машине.
+
+\section{Четырнадцать моделей каталога}
+
+В категории \texttt{decision} на момент снимка четырнадцать имён. Часть из них --- семейства с несколькими размерами; тег по умолчанию --- один из них.
+
+\begin{longtable}[]{@{}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 12\tabcolsep) * \real{0.1818}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 12\tabcolsep) * \real{0.1364}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 12\tabcolsep) * \real{0.1364}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 12\tabcolsep) * \real{0.1364}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 12\tabcolsep) * \real{0.1364}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 12\tabcolsep) * \real{0.1364}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 12\tabcolsep) * \real{0.1364}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedleft
+\#
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вендор
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+База
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Размеры
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вход
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тег (проверьте \texttt{ollama\ list})
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+1 & \textbf{Kev} & Jared Palmer & Qwen3.5 / Qwen3.8 & 0.8B, 4B, 9B, 27B & текст & \texttt{kev} (16 тегов) \\
+2 & Tev1 & Together AI & Qwen3.5 & 0.8B, 4B & текст & \texttt{tev1:0.8b}, \texttt{tev1:4b} \\
+3 & Nimble & Bespoke Labs & Qwen3.5-9B & 9B & текст & \texttt{nimble} \\
+4 & Nimble v3 & Bespoke Labs & Qwen3.5-9B & 9B & текст & \texttt{nimble-v3} \\
+5 & Clef & Cloudflare & Qwen3.8-27B & 27B & текст, изображения & \texttt{clef} (cloud) \\
+6 & Clef Flash & Cloudflare & Qwen3.5-9B & 9B & текст, изображения & \texttt{clef-flash} \\
+7 & d3 & vLLM Semantic Router & Qwen3.5 & 2B, 4B, 9B, 27B & текст, изображения & \texttt{d3} \\
+8 & pplx-decider & Perplexity & Qwen3.8-27B & 27B & текст, изображения & \texttt{pplx-decider} \\
+9 & pplx-decider Flash & Perplexity & Qwen3.5-4B & 4B & текст, изображения & \texttt{pplx-decider-flash} \\
+10 & d1 & Liquid AI & LFM2.5-VL-3B & 3B & текст, изображения & \texttt{d1} \\
+11 & d1-omni & Liquid AI & LFM2.5-Encoder & 0.6B & текст, изображения, аудио & \texttt{d1-omni} \\
+12 & autotrust-jev & AutoTrust & не раскрыта & 9B, 35B & текст, изображения & \texttt{autotrust-jev} \\
+13 & strands-decider & Strands Agents & не раскрыта & 2B & текст & \texttt{strands-decider} \\
+14 & laya & Convai & ModernBERT-large & 421M & текст & \texttt{laya} \\
+\end{longtable}
+
+Две оговорки к таблице. Первая: \texttt{clef} --- облачная модель, её нельзя скачать через \texttt{ollama\ pull}; остальные локальные. Вторая: имена тегов у новых четырёх записей могут отличаться от имени модели; \texttt{ollama\ list} --- источник истины. У Kev шестнадцать тегов от \texttt{0.8b-q8\_0} до \texttt{27b-mlx-bf16}; \texttt{kev:latest} не всегда самый большой или самый маленький, поэтому не полагайтесь на \texttt{latest}, если вам нужен конкретный размер.
+
+\section{Установка и основные команды}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} скачать модель (примеры)}
+ollama\PYG{+w}{ }pull\PYG{+w}{ }kev:4b
+ollama\PYG{+w}{ }pull\PYG{+w}{ }tev1:0.8b
+ollama\PYG{+w}{ }pull\PYG{+w}{ }laya
+ollama\PYG{+w}{ }pull\PYG{+w}{ }d1\PYGZhy{}omni
+
+\PYG{c+c1}{\PYGZsh{} что установлено и что реально загружено}
+ollama\PYG{+w}{ }list
+ollama\PYG{+w}{ }ps
+
+\PYG{c+c1}{\PYGZsh{} метаданные: параметры, квантование, контекст, capabilities}
+ollama\PYG{+w}{ }show\PYG{+w}{ }kev
+ollama\PYG{+w}{ }show\PYG{+w}{ }kev\PYG{+w}{ }\PYGZhy{}\PYGZhy{}modelfile
+ollama\PYG{+w}{ }show\PYG{+w}{ }kev\PYG{+w}{ }\PYGZhy{}\PYGZhy{}parameters
+ollama\PYG{+w}{ }show\PYG{+w}{ }laya
+
+\PYG{c+c1}{\PYGZsh{} удалить тег, чтобы освободить диск}
+ollama\PYG{+w}{ }rm\PYG{+w}{ }nimble\PYGZhy{}v3
+\end{Verbatim}
+\end{kevcodebox}
+
+Проверка API идёт теми же двумя запросами, что и в главе 2:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/api/tags\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/api/show\PYG{+w}{ }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}model\PYGZdq{}:\PYGZdq{}kev\PYGZdq{}\PYGZcb{}\PYGZsq{}}\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{ollama\ show} печатает то, что реально умеет установленный пакет. Если у \texttt{d1-omni} нет \texttt{audio} в \texttt{capabilities}, значит, ваша сборка Ollama ещё не поддерживает звук для этого тега, даже если карточка вендора его обещает. Это не ошибка модели, а версия рантайма.
+
+\texttt{ollama\ ps} важнее \texttt{ollama\ list} для проверки памяти: он показывает, что загружено сейчас и сколько занимает. Модель может весить 5.6 ГБ на диске и занимать 11 ГБ резидентно. На машине с 12 ГБ RAM разница между этими числами решает, будет ли она работать.
+
+\section{API: \texttt{/v1/systemone}}
+
+Ollama отдаёт TypeSafe-совместимый endpoint для decision-моделей. Форма запроса та же, что в главе 3: \texttt{model}, \texttt{state}, \texttt{questions}. Дополнительно можно передать \texttt{keep\_alive}, чтобы модель не выгружалась между запросами.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/v1/systemone\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}}
+\PYG{l+s+s1}{    \PYGZdq{}model\PYGZdq{}: \PYGZdq{}kev:4b\PYGZdq{},}
+\PYG{l+s+s1}{    \PYGZdq{}keep\PYGZus{}alive\PYGZdq{}: \PYGZdq{}10m\PYGZdq{},}
+\PYG{l+s+s1}{    \PYGZdq{}state\PYGZdq{}: \PYGZdq{}Shoes arrived two weeks late and in the wrong size. I also see two charges on my card.\PYGZdq{},}
+\PYG{l+s+s1}{    \PYGZdq{}questions\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{      \PYGZdq{}route\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{        \PYGZdq{}type\PYGZdq{}: \PYGZdq{}choice\PYGZdq{},}
+\PYG{l+s+s1}{        \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}Which team should handle this message?\PYGZdq{},}
+\PYG{l+s+s1}{        \PYGZdq{}criteria\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{          \PYGZdq{}billing\PYGZdq{}: \PYGZdq{}Charges, invoices, refunds and payment problems\PYGZdq{},}
+\PYG{l+s+s1}{          \PYGZdq{}returns\PYGZdq{}: \PYGZdq{}Exchanges, wrong items and damaged goods\PYGZdq{},}
+\PYG{l+s+s1}{          \PYGZdq{}technical\PYGZdq{}: \PYGZdq{}App errors, integrations and account access\PYGZdq{}}
+\PYG{l+s+s1}{        \PYGZcb{}}
+\PYG{l+s+s1}{      \PYGZcb{},}
+\PYG{l+s+s1}{      \PYGZdq{}refund\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{        \PYGZdq{}type\PYGZdq{}: \PYGZdq{}noul\PYGZdq{},}
+\PYG{l+s+s1}{        \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}Is the customer explicitly asking for a refund?\PYGZdq{}}
+\PYG{l+s+s1}{      \PYGZcb{}}
+\PYG{l+s+s1}{    \PYGZcb{}}
+\PYG{l+s+s1}{  \PYGZcb{}\PYGZsq{}}\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ содержит \texttt{answers}, \texttt{usage} и идентификатор запроса. Как и в Kev, \texttt{noul} возвращает вероятность \texttt{true}, \texttt{choice} --- выбранный ключ, \texttt{probabilities} и \texttt{confidence}, \texttt{score} --- уровень и \texttt{legend}. Не все модели каталога поддерживают все три типа; проверяйте на своих вопросах. Ожидайте поля \texttt{model}, \texttt{answers}, \texttt{usage}; для \texttt{noul} в ответе должен быть числовой \texttt{noul}, для \texttt{choice} --- \texttt{choice} и \texttt{probabilities}, для \texttt{score} --- \texttt{score}.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{json}\PYG{o}{,}\PYG{+w}{ }\PYG{n+nn}{urllib}\PYG{n+nn}{.}\PYG{n+nn}{request}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{ask}\PYG{p}{(}\PYG{n}{model}\PYG{p}{,} \PYG{n}{state}\PYG{p}{,} \PYG{n}{questions}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{body} \PYG{o}{=} \PYG{n}{json}\PYG{o}{.}\PYG{n}{dumps}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{model}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{model}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{state}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{questions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{questions}\PYG{p}{\PYGZcb{}}\PYG{p}{)}\PYG{o}{.}\PYG{n}{encode}\PYG{p}{(}\PYG{p}{)}
+    \PYG{n}{req} \PYG{o}{=} \PYG{n}{urllib}\PYG{o}{.}\PYG{n}{request}\PYG{o}{.}\PYG{n}{Request}\PYG{p}{(}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:11434/v1/systemone}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+        \PYG{n}{data}\PYG{o}{=}\PYG{n}{body}\PYG{p}{,} \PYG{n}{headers}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Content\PYGZhy{}Type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{application/json}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{p}{)}
+    \PYG{k}{with} \PYG{n}{urllib}\PYG{o}{.}\PYG{n}{request}\PYG{o}{.}\PYG{n}{urlopen}\PYG{p}{(}\PYG{n}{req}\PYG{p}{,} \PYG{n}{timeout}\PYG{o}{=}\PYG{l+m+mi}{900}\PYG{p}{)} \PYG{k}{as} \PYG{n}{resp}\PYG{p}{:}
+        \PYG{k}{return} \PYG{n}{json}\PYG{o}{.}\PYG{n}{loads}\PYG{p}{(}\PYG{n}{resp}\PYG{o}{.}\PYG{n}{read}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n}{decode}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+
+\PYG{n}{out} \PYG{o}{=} \PYG{n}{ask}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{laya}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{The invoice is wrong.}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{p}{\PYGZob{}}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instructions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Which team?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+              \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{criteria}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Invoices}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{returns}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Exchanges}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{out}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answers}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{out}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answers}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{confidence}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если сервер Ollama работает не на \texttt{127.0.0.1:11434}, замените \texttt{base\_url}. Для удалённого хоста включите \texttt{OLLAMA\_HOST} на стороне сервера и не открывайте порт в интернет без аутентификации: у Ollama её нет из коробки.
+
+\section{Modelfile и \texttt{ollama\ create}}
+
+Если у вас есть свой GGUF (например, обычная генеративная модель или собственный экспорт), его можно упаковать в тег Ollama. Modelfile --- это текстовый рецепт, а не сама модель.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+FROM ./my\PYGZhy{}decision\PYGZhy{}model.gguf
+TEMPLATE \PYGZob{}\PYGZob{} .Prompt \PYGZcb{}\PYGZcb{}
+PARAMETER num\PYGZus{}ctx 4096
+\PYGZsh{} необязательно:
+\PYGZsh{} PARAMETER temperature 1
+\PYGZsh{} LICENSE \PYGZdq{}\PYGZdq{}\PYGZdq{}...\PYGZdq{}\PYGZdq{}\PYGZdq{}
+\end{Verbatim}
+\end{kevcodebox}
+
+Создание и проверка:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+ollama\PYG{+w}{ }create\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}f\PYG{+w}{ }Modelfile
+ollama\PYG{+w}{ }show\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}\PYGZhy{}modelfile
+ollama\PYG{+w}{ }show\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}\PYGZhy{}parameters
+ollama\PYG{+w}{ }list
+\end{Verbatim}
+\end{kevcodebox}
+
+После создания сделайте smoke-тест на том же endpoint. Если модель создалась, но \texttt{/v1/systemone} не отвечает как decision endpoint, скорее всего это обычная генеративная GGUF без головы: проверьте, что тег действительно собран для decision-задачи, а не просто переименован.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nv}{MODEL}\PYG{o}{=}my\PYGZhy{}decision
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/v1/systemone\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZob{}\PYGZbs{}\PYGZdq{}model\PYGZbs{}\PYGZdq{}:\PYGZbs{}\PYGZdq{}}\PYG{n+nv}{\PYGZdl{}MODEL}\PYG{l+s+s2}{\PYGZbs{}\PYGZdq{},\PYGZbs{}\PYGZdq{}state\PYGZbs{}\PYGZdq{}:\PYGZbs{}\PYGZdq{}The app crashes after login.\PYGZbs{}\PYGZdq{},\PYGZbs{}\PYGZdq{}questions\PYGZbs{}\PYGZdq{}:\PYGZob{}\PYGZbs{}\PYGZdq{}bug\PYGZbs{}\PYGZdq{}:\PYGZob{}\PYGZbs{}\PYGZdq{}type\PYGZbs{}\PYGZdq{}:\PYGZbs{}\PYGZdq{}noul\PYGZbs{}\PYGZdq{},\PYGZbs{}\PYGZdq{}instructions\PYGZbs{}\PYGZdq{}:\PYGZbs{}\PYGZdq{}Is this a bug report?\PYGZbs{}\PYGZdq{}\PYGZcb{}\PYGZcb{}\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{ollama\ create} не добавляет decision-голову и не пересобирает маску. Он лишь регистрирует файл и параметры. Если исходный GGUF --- обычный LLM, \texttt{/v1/systemone} не станет работать от одной строки \texttt{FROM}.
+\end{kevcallout}
+
+\section{Локальный замер}
+
+Скрипт \texttt{book/code/python/ollama\_probe.py} задаёт один и тот же набор вопросов, делает прогревающий вызов, затем несколько замеров, а потом оценивает модель на десяти размеченных строках \texttt{evals/smoke-v1} с урезанным до 25 списком вариантов. Таблица ниже --- не переписанные вручную числа, а \texttt{book/data/ollama-probe.md}, который генерирует тот же скрипт.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} все установленные модели}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }book/code/python/ollama\PYGZus{}probe.py
+
+\PYG{c+c1}{\PYGZsh{} две конкретные модели, 10 строк}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }book/code/python/ollama\PYGZus{}probe.py\PYG{+w}{ }laya\PYG{+w}{ }tev1:0.8b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}rows\PYG{+w}{ }\PYG{l+m}{10}
+
+\PYG{c+c1}{\PYGZsh{} пересобрать таблицу из готового JSON, добавив метаданные /api/show}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }book/code/python/ollama\PYGZus{}probe.py\PYG{+w}{ }\PYGZhy{}\PYGZhy{}render\PYG{+w}{ }book/data/ollama\PYGZhy{}probe.json
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.0909}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.0909}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.1212}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.0909}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.1212}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.1212}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.1212}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.1212}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 16\tabcolsep) * \real{0.1212}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Парам.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Квант.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вход
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+\texttt{num\_ctx}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+мс
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Ток.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Точн.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+\texttt{confidence}
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{kev:latest} & 9B & Q4\_K\_M & текст & 73728 & 261 & 146 & 0.6 & 0.903 \\
+\texttt{laya} & 421M & BF16 & текст & 512 & 76 & 179 & 0.6 & 0.846 \\
+\texttt{tev1:0.8b} & 773M & Q8\_0 & текст & 8192 & 78 & 435 & 0.5 & 0.822 \\
+\texttt{d1-omni} & 381M & Q8\_0 & текст, изображения & 16384 & 37 & 193 & 0.5 & 0.887 \\
+\end{longtable}
+
+В таблице только те теги, которые были установлены на машине замера. Это не весь каталог: отсутствие строки означает «не установлено», а не «не существует». Колонка «Токенов» --- \texttt{usage.input\_tokens} из ответа; у разных шаблонов она разная, поэтому задержку нельзя делить на токены и получать универсальное «мс на токен».
+
+Три вывода из замера. Память --- стена: 9B и 27B в контейнер с 12 ГБ RAM не влезают, сколько бы ни было свободно на диске. Порядок по скорости обычно сохраняется: меньшая модель быстрее большей, короткий prompt быстрее длинного. И уверенность завышена у всех: средняя \texttt{confidence} 0.82--0.90 при точности 0.5--0.6 на чужом наборе. Это ровно та проблема, которую глава 6 лечит температурой на ваших данных.
+
+\begin{kevcallout}{Оговорка}{muted}
+Замер на CPU не предсказывает latency на GPU. Он показывает нижнюю границу и то, какие модели вообще помещаются в память. Для продакшена мерьте на своём железе и с \texttt{keep\_alive}, чтобы не платить за загрузку весов на каждом запросе.
+\end{kevcallout}
+
+\section{GGUF: конвертация и её границы}
+
+\texttt{ollama\ pull} работает с GGUF-артефактами, но это не значит, что любую decision-модель можно получить конвертацией. У Kev в репозитории нет экспортёра в GGUF или ONNX, и это осознанное решение: pointer head, раздельные состояния границ и блочно-каузальная маска не входят в стандартный граф LLM. Если экспортировать только бэкбон, на стороне инференса всё равно придётся заново реализовать упаковку, маску и голову --- и доказать паритет.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Путь
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что получится
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ограничение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{ollama\ pull\ kev} & готовый артефакт с головой & это опубликованный тег, не ваш delta \\
+Конвертация бэкбона в GGUF & LLM без decision-головы & нужен свой рантайм для головы и маски \\
+Полный экспорт Kev & нет в репозитории & голова и маска вне стандартного графа \\
+\end{longtable}
+
+Если вам нужен именно GGUF, относитесь к этому как к отдельному проекту: свой экспортёр, свой рантайм, отдельная проверка паритета на \texttt{tests/test\_model.py} и на вашем наборе. Опубликованный \texttt{kev} в Ollama --- пример того, что такой проект возможен, а не доказательство, что он бесплатный.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не сравнивайте GGUF-тег с вашим LoRA-чекпоинтом по имени. \texttt{kev:9b-q4\_K\_M} --- это квантованная сборка релиза, а не «тот же чекпоинт в другом формате». Квантование меняет ответы: на 231 задаче JevBench 9B BF16 и NVFP4 отличались на один ответ, а 27B --- на три в другую сторону. Это шум на такой выборке, но он означает, что паритет надо измерять, а не предполагать.
+\end{kevcallout}
+
+\section{Железо и выбор тега}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Память
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Разумные теги
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Почему
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+8 ГБ RAM & \texttt{laya}, \texttt{d1-omni}, \texttt{tev1:0.8b}, \texttt{kev:0.8b} & 0.4--0.8B, сотни мегабайт \\
+16 ГБ RAM & \texttt{kev:4b}, \texttt{d3:4b}, \texttt{tev1:4b} & 3--6 ГБ, приемлемое качество \\
+32--64 ГБ RAM & \texttt{kev:9b}, \texttt{clef-flash}, \texttt{nimble} & 9B в Q4/Q8, нужен запас под KV-кэш \\
+80 ГБ GPU & \texttt{kev:27b}, \texttt{clef}, \texttt{pplx-decider} & 17--20 ГБ в Q4, лучшие числа линейки \\
+Облако & \texttt{clef} & не скачивается локально \\
+\end{longtable}
+
+Выбор почти никогда не делается по одному числу. Сначала отсекаются модели, которые не влезают в память и не умеют нужную модальность. Потом на 50--100 своих примерах сравниваются два-три кандидата. Потом победитель калибруется, и только тогда идёт в продакшен. Опубликованные бенчмарки годятся, чтобы выбрать этих двух-трёх кандидатов, а не чтобы объявить победителя.
+
+\section{Диагностика}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} какой endpoint доступен}
+curl\PYG{+w}{ }\PYGZhy{}i\PYG{+w}{ }http://127.0.0.1:11434/api/tags
+
+\PYG{c+c1}{\PYGZsh{} модель видна runtime}
+ollama\PYG{+w}{ }show\PYG{+w}{ }my\PYGZhy{}decision
+ollama\PYG{+w}{ }ps
+
+\PYG{c+c1}{\PYGZsh{} детальная metadata}
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/api/show\PYG{+w}{ }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}model\PYGZdq{}:\PYGZdq{}my\PYGZhy{}decision\PYGZdq{}\PYGZcb{}\PYGZsq{}}\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+
+\PYG{c+c1}{\PYGZsh{} логи сервиса (Linux/systemd)}
+journalctl\PYG{+w}{ }\PYGZhy{}u\PYG{+w}{ }ollama\PYG{+w}{ }\PYGZhy{}\PYGZhy{}no\PYGZhy{}pager\PYG{+w}{ }\PYGZhy{}n\PYG{+w}{ }\PYG{l+m}{100}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если модель создалась, но \texttt{/v1/systemone} не работает как decision endpoint, проверьте, что это действительно decision-модель, а не обычная генеративная GGUF. Если \texttt{ollama\ pull} не находит тег, сверьте имя с \texttt{ollama\ list} и карточкой вендора: у новых записей каталога тег может отличаться от имени модели.
+
+\section{Минимальная проверка перед использованием}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \texttt{ollama\ ps} под нагрузкой: сколько резидентно занимает выбранный тег.
+\item
+  \texttt{ollama\ show}: \texttt{num\_ctx}, \texttt{capabilities}, квантование.
+\item
+  Один запрос из главы 1: отвечает ли модель на все три типа вопросов.
+\item
+  Десять своих размеченных строк: accuracy и средняя \texttt{confidence}.
+\item
+  \texttt{keep\_alive}: не выгружается ли модель между запросами.
+\item
+  Сравнение с Kev или другой моделью на тех же строках, а не по чужим таблицам.
+\end{enumerate}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Запустите \texttt{ollama\ list} и \texttt{ollama\ show} для всех установленных decision-тегов. Составьте таблицу «тег → параметры → квант → \texttt{num\_ctx} → capabilities».
+\item
+  Скачайте \texttt{laya} и \texttt{kev:0.8b}. Прогоните \texttt{ollama\_probe.py} на десяти строках. Совпадает ли порядок с таблицей F.5?
+\item
+  Соберите свой тег из GGUF через Modelfile и \texttt{ollama\ create}. Какие параметры вы задали явно, а какие остались по умолчанию?
+\item
+  Отправьте один и тот же запрос с \texttt{keep\_alive:\ "0"} и \texttt{keep\_alive:\ "10m"}. Сравните latency первого и второго запроса.
+\item
+  Возьмите модель, которая не влезает в вашу RAM, и объясните по \texttt{ollama\ ps} и размеру файла, почему.
+\item
+  Проверьте, поддерживает ли ваша сборка Ollama \texttt{audio} у \texttt{d1-omni}. Если нет --- что нужно обновить?
+\item
+  Попробуйте найти в каталоге тег, которого нет в таблице F.1. Обновите таблицу по \texttt{ollama\ list}, не выдумывая числа.
+\item
+  Объясните, почему конвертация Kev в GGUF --- отдельный проект, а не вызов одной команды. Какие три компонента придётся реализовать в рантайме?
+\end{enumerate}

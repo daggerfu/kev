@@ -1,0 +1,734 @@
+Decoder-модель читает слева направо и поэтому естественно дружит с каузальной маской. Encoder-модель устроена иначе: двунаправленное внимание позволяет каждому токену видеть весь вход. Для обычной классификации это плюс. Для decision-задачи это одновременно плюс и источник тонкой ошибки. Плюс в том, что вариант может прочитать весь state и вопрос целиком. Ошибка в том, что варианты могут прочитать друг друга, если вы просто склеите их в одну строку.
+
+Эта глава показывает два рабочих способа превратить encoder в decision model: cross-encoder pairs и packed sequence с block mask. Мы будем опираться на \texttt{book/code/python/encoder\_decision.py} и использовать Laya (ModernBERT-large, 512 токенов контекста) как практический case study.
+
+\section{Что меняется по сравнению с decoder-ом}
+
+В decoder-главе мы полагались на каузальность: токен не видел будущее. В encoder-е будущего и прошлого в этом смысле нет --- есть только маска внимания. Значит, инвариант «вариант не видит чужой вариант» больше не даётся архитектурой бесплатно. Его нужно построить.
+
+У encoder-подхода есть и сильная сторона. Для коротких state он часто даёт очень дешёвый и качественный scoring. Не нужно генерировать текст, не нужен KV-cache, не нужна авторегрессивная петля. Важны три вопроса: как собрать вход, где брать представление варианта и как не дать вариантам утечь друг в друга.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Свойство
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Causal decoder
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Bidirectional encoder
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Направление внимания & слева направо & во все разрешённые стороны \\
+Естественная изоляция вопросов & через block-causal mask & только через маску или отдельные прогоны \\
+Длинный контекст & часто больше (зависит от модели) & часто короче (у ModernBERT-large 512) \\
+Типовой формат & packed state + branches & pair scoring или packed с block mask \\
+Сильная сторона & длинные state, общий prefix & короткие/средние state, дешёвый скоринг \\
+\end{longtable}
+
+Laya полезна как case study именно здесь. Это encoder-style decision model на базе ModernBERT-large: 421M параметров, контекст 512 токенов, текстовый вход. На задачах, где state умещается в этот бюджет, такой encoder может быть очень практичным. Но он сразу накладывает дисциплину: длинный документ нужно резать, суммаризировать или раскладывать на поля.
+
+\section{Два режима}
+
+В \texttt{encoder\_decision.py} есть два режима.
+
+\textbf{Mode A --- packed.} Один вход содержит state, вопрос, все варианты и маркер решения. Encoder делает один проход, но мы вручную запрещаем option A смотреть на option B.
+
+\textbf{Mode B --- pairs.} Каждый вариант оценивается отдельной парой:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[CLS] state + question [SEP] option\PYGZus{}k [SEP]
+\end{Verbatim}
+\end{kevcodebox}
+
+Модель запускается \texttt{K} раз (или батчем из \texttt{K} строк). Это дороже при большом \texttt{K}, но концептуально очень просто: изоляция вариантов получается автоматически, потому что варианты физически находятся в разных входах.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Критерий
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Packed + block mask
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Cross-encoder pairs
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Число forward pass & 1 на запись & \texttt{K} на запись или \texttt{K} строк в батче \\
+Изоляция вариантов & нужно построить маску & получается сама \\
+Сложность кода & выше & ниже \\
+Стоимость при большом \texttt{K} & обычно ниже & растёт линейно по \texttt{K} \\
+Дебаг & сложнее & проще \\
+Хороший первый шаг & когда пары уже дорогие & почти всегда \\
+\end{longtable}
+
+Если вы делаете первую encoder-decision модель, начните с pairs. Когда поймёте метрики, форму данных и ошибки, можно перейти к packed-режиму ради скорости.
+
+\section{Учебный скрипт целиком}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+ch}{\PYGZsh{}!/usr/bin/env python3}
+\PYG{l+s+sd}{\PYGZdq{}\PYGZdq{}\PYGZdq{}Reference: turn a pretrained bidirectional encoder into a decision model.}
+
+\PYG{l+s+sd}{This file is the encoder\PYGZhy{}side counterpart to decoder\PYGZus{}decision.py.}
+\PYG{l+s+sd}{It shows two practical modes for BERT/ModernBERT\PYGZhy{}style models:}
+
+\PYG{l+s+sd}{MODE A — Packed sequence with a block\PYGZhy{}diagonal/segment attention mask}
+\PYG{l+s+sd}{    One input contains state + all options + a decision marker.}
+\PYG{l+s+sd}{    The attention mask is 2D/4D and prevents option tokens from attending to}
+\PYG{l+s+sd}{    other options. This keeps options isolated while still allowing a single}
+\PYG{l+s+sd}{    encoder pass.}
+
+\PYG{l+s+sd}{MODE B — Cross\PYGZhy{}encoder pairs}
+\PYG{l+s+sd}{    Score each option independently:}
+\PYG{l+s+sd}{        [CLS] state + question [SEP] option\PYGZus{}k [SEP]}
+\PYG{l+s+sd}{    Run the encoder K times (or batch K rows) and apply a small scorer to the}
+\PYG{l+s+sd}{    pooled representation. This is simple, robust, and easy to calibrate, but}
+\PYG{l+s+sd}{    costs more compute for large K.}
+
+\PYG{l+s+sd}{The script uses a tiny random BERT config for \PYGZhy{}\PYGZhy{}dry\PYGZhy{}run (no downloads).}
+\PYG{l+s+sd}{A real ModernBERT/BERT model can be loaded with \PYGZhy{}\PYGZhy{}model, which may download.}
+
+\PYG{l+s+sd}{Examples:}
+\PYG{l+s+sd}{    python3 encoder\PYGZus{}decision.py \PYGZhy{}\PYGZhy{}dry\PYGZhy{}run}
+\PYG{l+s+sd}{    python3 encoder\PYGZus{}decision.py \PYGZhy{}\PYGZhy{}dry\PYGZhy{}run \PYGZhy{}\PYGZhy{}mode pairs}
+\PYG{l+s+sd}{    python3 encoder\PYGZus{}decision.py \PYGZhy{}\PYGZhy{}model answerdotai/ModernBERT\PYGZhy{}base \PYGZhy{}\PYGZhy{}dry\PYGZhy{}run\PYGZhy{}real\PYGZhy{}tokenizer}
+
+\PYG{l+s+sd}{Shape walkthrough (mode A, packed):}
+\PYG{l+s+sd}{    input\PYGZus{}ids:      [B, L]}
+\PYG{l+s+sd}{    attention\PYGZus{}mask: [B, L]          1=real token, 0=padding}
+\PYG{l+s+sd}{    block\PYGZus{}mask:     [B, L, L]       1=may attend, 0=must not attend}
+\PYG{l+s+sd}{    option\PYGZus{}spans:   [B, K, 2]       (start, end) token indices per option}
+\PYG{l+s+sd}{    decide\PYGZus{}pos:     [B]             position of [DECIDE] marker}
+
+\PYG{l+s+sd}{    hidden = encoder(input\PYGZus{}ids, attention\PYGZus{}mask=block\PYGZus{}mask)[0]   \PYGZsh{} [B, L, H]}
+\PYG{l+s+sd}{    option\PYGZus{}states = pool(hidden, option\PYGZus{}spans)                  \PYGZsh{} [B, K, H]}
+\PYG{l+s+sd}{    decide\PYGZus{}state  = hidden[arange(B), decide\PYGZus{}pos]               \PYGZsh{} [B, H]}
+\PYG{l+s+sd}{    logits = PointerHead(option\PYGZus{}states, decide\PYGZus{}state)            \PYGZsh{} [B, K]}
+\PYG{l+s+sd}{    probs  = softmax(logits)                                     \PYGZsh{} [B, K]}
+
+\PYG{l+s+sd}{The key encoder\PYGZhy{}specific invariant: bidirectional attention means every token can}
+\PYG{l+s+sd}{see every other token unless you mask it. So isolation is YOUR responsibility.}
+\PYG{l+s+sd}{\PYGZdq{}\PYGZdq{}\PYGZdq{}}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{\PYGZus{}\PYGZus{}future\PYGZus{}\PYGZus{}}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{annotations}
+
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{argparse}
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{math}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{dataclasses}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{dataclass}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typing}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Dict}\PYG{p}{,} \PYG{n}{List}\PYG{p}{,} \PYG{n}{Optional}\PYG{p}{,} \PYG{n}{Sequence}\PYG{p}{,} \PYG{n}{Tuple}
+
+\PYG{k}{try}\PYG{p}{:}
+    \PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+    \PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}\PYG{n+nn}{.}\PYG{n+nn}{nn}\PYG{+w}{ }\PYG{k}{as}\PYG{+w}{ }\PYG{n+nn}{nn}
+    \PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}\PYG{n+nn}{.}\PYG{n+nn}{nn}\PYG{n+nn}{.}\PYG{n+nn}{functional}\PYG{+w}{ }\PYG{k}{as}\PYG{+w}{ }\PYG{n+nn}{F}
+\PYG{k}{except} \PYG{n+ne}{Exception} \PYG{k}{as} \PYG{n}{exc}\PYG{p}{:}  \PYG{c+c1}{\PYGZsh{} pragma: no cover}
+    \PYG{n}{torch} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{nn} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{F} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{\PYGZus{}TORCH\PYGZus{}IMPORT\PYGZus{}ERROR} \PYG{o}{=} \PYG{n}{exc}
+\PYG{k}{else}\PYG{p}{:}
+    \PYG{n}{\PYGZus{}TORCH\PYGZus{}IMPORT\PYGZus{}ERROR} \PYG{o}{=} \PYG{k+kc}{None}
+
+\PYG{k}{try}\PYG{p}{:}
+    \PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{transformers}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{AutoModel}\PYG{p}{,} \PYG{n}{AutoTokenizer}\PYG{p}{,} \PYG{n}{BertConfig}\PYG{p}{,} \PYG{n}{BertModel}
+\PYG{k}{except} \PYG{n+ne}{Exception} \PYG{k}{as} \PYG{n}{exc}\PYG{p}{:}  \PYG{c+c1}{\PYGZsh{} pragma: no cover}
+    \PYG{n}{AutoModel} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{AutoTokenizer} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{BertConfig} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{BertModel} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{\PYGZus{}TRANSFORMERS\PYGZus{}IMPORT\PYGZus{}ERROR} \PYG{o}{=} \PYG{n}{exc}
+\PYG{k}{else}\PYG{p}{:}
+    \PYG{n}{\PYGZus{}TRANSFORMERS\PYGZus{}IMPORT\PYGZus{}ERROR} \PYG{o}{=} \PYG{k+kc}{None}
+
+\PYG{k}{try}\PYG{p}{:}
+    \PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{peft}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{LoraConfig}\PYG{p}{,} \PYG{n}{TaskType}\PYG{p}{,} \PYG{n}{get\PYGZus{}peft\PYGZus{}model}
+\PYG{k}{except} \PYG{n+ne}{Exception}\PYG{p}{:}  \PYG{c+c1}{\PYGZsh{} pragma: no cover}
+    \PYG{n}{LoraConfig} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{TaskType} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+    \PYG{n}{get\PYGZus{}peft\PYGZus{}model} \PYG{o}{=} \PYG{k+kc}{None}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+
+\PYG{c+c1}{\PYGZsh{} \PYGZhy{}\PYGZhy{}\PYGZhy{} Data model \PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}}
+
+\PYG{n+nd}{@dataclass}
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{DecisionExample}\PYG{p}{:}
+    \PYG{n}{state}\PYG{p}{:} \PYG{n+nb}{str}
+    \PYG{n}{question}\PYG{p}{:} \PYG{n+nb}{str}
+    \PYG{n}{options}\PYG{p}{:} \PYG{n}{Dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{str}\PYG{p}{]}
+    \PYG{n}{answer}\PYG{p}{:} \PYG{n+nb}{str}
+
+\PYG{n+nd}{@dataclass}
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{PackedBatch}\PYG{p}{:}
+    \PYG{n}{input\PYGZus{}ids}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}      \PYG{c+c1}{\PYGZsh{} [B, L]}
+    \PYG{n}{attention\PYGZus{}mask}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}} \PYG{c+c1}{\PYGZsh{} [B, L] padding mask}
+    \PYG{n}{block\PYGZus{}mask}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}     \PYG{c+c1}{\PYGZsh{} [B, 1, L, L] or [B, L, L] attention allow mask}
+    \PYG{n}{option\PYGZus{}spans}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}   \PYG{c+c1}{\PYGZsh{} [B, K, 2] start/end inclusive, \PYGZhy{}1 for pad}
+    \PYG{n}{decide\PYGZus{}pos}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}     \PYG{c+c1}{\PYGZsh{} [B]}
+    \PYG{n}{labels}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}         \PYG{c+c1}{\PYGZsh{} [B]}
+    \PYG{n}{option\PYGZus{}keys}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{]}\PYG{p}{]}
+
+\PYG{n+nd}{@dataclass}
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{PairBatch}\PYG{p}{:}
+    \PYG{n}{input\PYGZus{}ids}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}      \PYG{c+c1}{\PYGZsh{} [B*K, L]}
+    \PYG{n}{attention\PYGZus{}mask}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}} \PYG{c+c1}{\PYGZsh{} [B*K, L]}
+    \PYG{n}{option\PYGZus{}index}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}   \PYG{c+c1}{\PYGZsh{} [B*K] which option this row is}
+    \PYG{n}{example\PYGZus{}index}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}  \PYG{c+c1}{\PYGZsh{} [B*K] which example this row belongs to}
+    \PYG{n}{labels}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}         \PYG{c+c1}{\PYGZsh{} [B] correct option index per example}
+    \PYG{n}{num\PYGZus{}options}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]}
+
+\PYG{c+c1}{\PYGZsh{} \PYGZhy{}\PYGZhy{}\PYGZhy{} Simple tokenizer for dry\PYGZhy{}run \PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}}
+
+\PYG{n}{CLS} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{[CLS]}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{SEP} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{[SEP]}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{PAD} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{[PAD]}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{UNK} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{[UNK]}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{DECIDE} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{[DECIDE]}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{OPT} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{[OPT]}\PYG{l+s+s2}{\PYGZdq{}}  \PYG{c+c1}{\PYGZsh{} marks start of an option span in packed mode}
+
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{SimpleTokenizer}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{k+kc}{None}\PYG{p}{:}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{special} \PYG{o}{=} \PYG{p}{[}\PYG{n}{PAD}\PYG{p}{,} \PYG{n}{UNK}\PYG{p}{,} \PYG{n}{CLS}\PYG{p}{,} \PYG{n}{SEP}\PYG{p}{,} \PYG{n}{DECIDE}\PYG{p}{,} \PYG{n}{OPT}\PYG{p}{]}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{:} \PYG{n}{Dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{int}\PYG{p}{]} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{n}{t}\PYG{p}{:} \PYG{n}{i} \PYG{k}{for} \PYG{n}{i}\PYG{p}{,} \PYG{n}{t} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{special}\PYG{p}{)}\PYG{p}{\PYGZcb{}}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{inv} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{n}{i}\PYG{p}{:} \PYG{n}{t} \PYG{k}{for} \PYG{n}{t}\PYG{p}{,} \PYG{n}{i} \PYG{o+ow}{in} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{\PYGZcb{}}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{pad\PYGZus{}token\PYGZus{}id} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{[}\PYG{n}{PAD}\PYG{p}{]}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{unk\PYGZus{}token\PYGZus{}id} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{[}\PYG{n}{UNK}\PYG{p}{]}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{cls\PYGZus{}token\PYGZus{}id} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{[}\PYG{n}{CLS}\PYG{p}{]}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{sep\PYGZus{}token\PYGZus{}id} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{[}\PYG{n}{SEP}\PYG{p}{]}
+
+    \PYG{n+nd}{@property}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{vocab\PYGZus{}size}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n+nb}{int}\PYG{p}{:}
+        \PYG{k}{return} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{)}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{add\PYGZus{}tokens}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{tokens}\PYG{p}{:} \PYG{n}{Sequence}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{]}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{k+kc}{None}\PYG{p}{:}
+        \PYG{k}{for} \PYG{n}{tok} \PYG{o+ow}{in} \PYG{n}{tokens}\PYG{p}{:}
+            \PYG{k}{if} \PYG{n}{tok} \PYG{o+ow}{not} \PYG{o+ow}{in} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{:}
+                \PYG{n}{i} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{)}
+                \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{[}\PYG{n}{tok}\PYG{p}{]} \PYG{o}{=} \PYG{n}{i}
+                \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{inv}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]} \PYG{o}{=} \PYG{n}{tok}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{encode}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{text}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{p}{:} \PYG{n+nb}{bool} \PYG{o}{=} \PYG{k+kc}{False}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]}\PYG{p}{:}
+        \PYG{k}{for} \PYG{n}{tok} \PYG{o+ow}{in} \PYG{p}{[}\PYG{n}{CLS}\PYG{p}{,} \PYG{n}{SEP}\PYG{p}{,} \PYG{n}{DECIDE}\PYG{p}{,} \PYG{n}{OPT}\PYG{p}{]}\PYG{p}{:}
+            \PYG{n}{text} \PYG{o}{=} \PYG{n}{text}\PYG{o}{.}\PYG{n}{replace}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{tok}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ }\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+        \PYG{n}{ids}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+        \PYG{k}{for} \PYG{n}{piece} \PYG{o+ow}{in} \PYG{n}{text}\PYG{o}{.}\PYG{n}{strip}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n}{split}\PYG{p}{(}\PYG{p}{)}\PYG{p}{:}
+            \PYG{k}{if} \PYG{o+ow}{not} \PYG{n}{piece}\PYG{p}{:}
+                \PYG{k}{continue}
+            \PYG{k}{if} \PYG{n}{piece} \PYG{o+ow}{not} \PYG{o+ow}{in} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{p}{:}
+                \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{add\PYGZus{}tokens}\PYG{p}{(}\PYG{p}{[}\PYG{n}{piece}\PYG{p}{]}\PYG{p}{)}
+            \PYG{n}{ids}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{vocab}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{n}{piece}\PYG{p}{,} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{unk\PYGZus{}token\PYGZus{}id}\PYG{p}{)}\PYG{p}{)}
+        \PYG{k}{if} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{p}{:}
+            \PYG{n}{ids} \PYG{o}{=} \PYG{p}{[}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{cls\PYGZus{}token\PYGZus{}id}\PYG{p}{]} \PYG{o}{+} \PYG{n}{ids} \PYG{o}{+} \PYG{p}{[}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{sep\PYGZus{}token\PYGZus{}id}\PYG{p}{]}
+        \PYG{k}{return} \PYG{n}{ids}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}call\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{text}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{p}{:} \PYG{n+nb}{bool} \PYG{o}{=} \PYG{k+kc}{False}\PYG{p}{,} \PYG{o}{*}\PYG{o}{*}\PYG{n}{\PYGZus{}}\PYG{p}{:} \PYG{n+nb}{object}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{Dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]}\PYG{p}{]}\PYG{p}{:}
+        \PYG{n}{ids} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{encode}\PYG{p}{(}\PYG{n}{text}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{p}{)}
+        \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{ids}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{attention\PYGZus{}mask}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{l+m+mi}{1}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}\PYG{p}{\PYGZcb{}}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{sanitize}\PYG{p}{(}\PYG{n}{text}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n+nb}{str}\PYG{p}{:}
+    \PYG{k}{for} \PYG{n}{tok} \PYG{o+ow}{in} \PYG{p}{[}\PYG{n}{CLS}\PYG{p}{,} \PYG{n}{SEP}\PYG{p}{,} \PYG{n}{DECIDE}\PYG{p}{,} \PYG{n}{OPT}\PYG{p}{,} \PYG{n}{PAD}\PYG{p}{,} \PYG{n}{UNK}\PYG{p}{]}\PYG{p}{:}
+        \PYG{n}{text} \PYG{o}{=} \PYG{n}{text}\PYG{o}{.}\PYG{n}{replace}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ }\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{text}
+
+\PYG{c+c1}{\PYGZsh{} \PYGZhy{}\PYGZhy{}\PYGZhy{} Mode A: packed sequence \PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{build\PYGZus{}packed\PYGZus{}record}\PYG{p}{(}\PYG{n}{example}\PYG{p}{:} \PYG{n}{DecisionExample}\PYG{p}{,} \PYG{n}{tokenizer}\PYG{p}{,} \PYG{o}{*}\PYG{p}{,} \PYG{n}{max\PYGZus{}length}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{256}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{Dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{object}\PYG{p}{]}\PYG{p}{:}
+\PYG{+w}{    }\PYG{l+s+sd}{\PYGZdq{}\PYGZdq{}\PYGZdq{}Pack state + question + all options into one encoder input.}
+
+\PYG{l+s+sd}{    Layout:}
+\PYG{l+s+sd}{        [CLS] state question [SEP] [OPT] opt1 tokens [SEP] [OPT] opt2 tokens [SEP] ... [DECIDE]}
+
+\PYG{l+s+sd}{    We assign a block id to every token:}
+\PYG{l+s+sd}{        block 0 = prefix ([CLS], state, question, first [SEP]) and [DECIDE]}
+\PYG{l+s+sd}{        block k = option k tokens including its [OPT] and [SEP]}
+
+\PYG{l+s+sd}{    The block attention mask allows:}
+\PYG{l+s+sd}{        \PYGZhy{} prefix tokens \PYGZlt{}\PYGZhy{}\PYGZgt{} prefix tokens}
+\PYG{l+s+sd}{        \PYGZhy{} option k tokens \PYGZlt{}\PYGZhy{}\PYGZgt{} prefix tokens}
+\PYG{l+s+sd}{        \PYGZhy{} option k tokens \PYGZlt{}\PYGZhy{}\PYGZgt{} option k tokens}
+\PYG{l+s+sd}{        \PYGZhy{} decide token \PYGZlt{}\PYGZhy{}\PYGZgt{} prefix tokens}
+\PYG{l+s+sd}{        \PYGZhy{} NO option k \PYGZlt{}\PYGZhy{}\PYGZgt{} option j when k != j}
+
+\PYG{l+s+sd}{    This is the encoder equivalent of \PYGZdq{}isolation\PYGZdq{}. Without it, a bidirectional}
+\PYG{l+s+sd}{    encoder would let option A read option B, which makes probabilities depend on}
+\PYG{l+s+sd}{    which other options are present in the same packed input.}
+\PYG{l+s+sd}{    \PYGZdq{}\PYGZdq{}\PYGZdq{}}
+    \PYG{n}{state} \PYG{o}{=} \PYG{n}{sanitize}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{state}\PYG{p}{)}
+    \PYG{n}{question} \PYG{o}{=} \PYG{n}{sanitize}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{question}\PYG{p}{)}
+    \PYG{n}{prefix\PYGZus{}text} \PYG{o}{=} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{state}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{question}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{n}{prefix\PYGZus{}ids} \PYG{o}{=} \PYG{p}{[}\PYG{n}{tokenizer}\PYG{o}{.}\PYG{n}{cls\PYGZus{}token\PYGZus{}id}\PYG{p}{]} \PYG{o}{+} \PYG{n}{tokenizer}\PYG{p}{(}\PYG{n}{prefix\PYGZus{}text}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{+} \PYG{p}{[}\PYG{n}{tokenizer}\PYG{o}{.}\PYG{n}{sep\PYGZus{}token\PYGZus{}id}\PYG{p}{]}
+    \PYG{n}{input\PYGZus{}ids}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]} \PYG{o}{=} \PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{prefix\PYGZus{}ids}\PYG{p}{)}
+    \PYG{c+c1}{\PYGZsh{} Block 0 for prefix.}
+    \PYG{n}{block\PYGZus{}ids}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]} \PYG{o}{=} \PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{p}{)}
+
+    \PYG{n}{option\PYGZus{}spans}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n}{Tuple}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{,} \PYG{n+nb}{int}\PYG{p}{]}\PYG{p}{]} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{n}{option\PYGZus{}keys}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{]} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{p}{(}\PYG{n}{key}\PYG{p}{,} \PYG{n}{desc}\PYG{p}{)} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{options}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,} \PYG{n}{start}\PYG{o}{=}\PYG{l+m+mi}{1}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{key\PYGZus{}s} \PYG{o}{=} \PYG{n}{sanitize}\PYG{p}{(}\PYG{n+nb}{str}\PYG{p}{(}\PYG{n}{key}\PYG{p}{)}\PYG{p}{)}
+        \PYG{n}{desc\PYGZus{}s} \PYG{o}{=} \PYG{n}{sanitize}\PYG{p}{(}\PYG{n+nb}{str}\PYG{p}{(}\PYG{n}{desc}\PYG{p}{)}\PYG{p}{)}
+        \PYG{n}{opt\PYGZus{}text} \PYG{o}{=} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{OPT}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{key\PYGZus{}s}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{desc\PYGZus{}s}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}
+        \PYG{n}{opt\PYGZus{}ids} \PYG{o}{=} \PYG{n}{tokenizer}\PYG{p}{(}\PYG{n}{opt\PYGZus{}text}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{+} \PYG{p}{[}\PYG{n}{tokenizer}\PYG{o}{.}\PYG{n}{sep\PYGZus{}token\PYGZus{}id}\PYG{p}{]}
+        \PYG{n}{start} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{p}{)}
+        \PYG{n}{input\PYGZus{}ids}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{n}{opt\PYGZus{}ids}\PYG{p}{)}
+        \PYG{n}{end} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{p}{)} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1}  \PYG{c+c1}{\PYGZsh{} inclusive span end (points to [SEP] of option)}
+        \PYG{n}{option\PYGZus{}spans}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{(}\PYG{n}{start}\PYG{p}{,} \PYG{n}{end}\PYG{p}{)}\PYG{p}{)}
+        \PYG{n}{option\PYGZus{}keys}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n+nb}{str}\PYG{p}{(}\PYG{n}{key}\PYG{p}{)}\PYG{p}{)}
+        \PYG{n}{block\PYGZus{}ids}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{p}{[}\PYG{n}{k}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{opt\PYGZus{}ids}\PYG{p}{)}\PYG{p}{)}
+
+    \PYG{n}{decide\PYGZus{}ids} \PYG{o}{=} \PYG{n}{tokenizer}\PYG{p}{(}\PYG{n}{DECIDE}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+    \PYG{n}{decide\PYGZus{}pos} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{p}{)}
+    \PYG{n}{input\PYGZus{}ids}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{n}{decide\PYGZus{}ids}\PYG{p}{)}
+    \PYG{n}{block\PYGZus{}ids}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{decide\PYGZus{}ids}\PYG{p}{)}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} decide belongs to prefix/global block}
+
+    \PYG{k}{if} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{max\PYGZus{}length}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Packed input too long: }\PYG{l+s+si}{\PYGZob{}}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{p}{)}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ \PYGZgt{} }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{max\PYGZus{}length}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{k}{if} \PYG{n}{example}\PYG{o}{.}\PYG{n}{answer} \PYG{o+ow}{not} \PYG{o+ow}{in} \PYG{n}{example}\PYG{o}{.}\PYG{n}{options}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Answer }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{example}\PYG{o}{.}\PYG{n}{answer}\PYG{l+s+si}{!r\PYGZcb{}}\PYG{l+s+s2}{ not in options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{n}{label} \PYG{o}{=} \PYG{n}{option\PYGZus{}keys}\PYG{o}{.}\PYG{n}{index}\PYG{p}{(}\PYG{n+nb}{str}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{answer}\PYG{p}{)}\PYG{p}{)}
+
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{input\PYGZus{}ids}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{block\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{block\PYGZus{}ids}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}spans}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{option\PYGZus{}spans}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decide\PYGZus{}pos}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{decide\PYGZus{}pos}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{label}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}keys}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{option\PYGZus{}keys}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{make\PYGZus{}block\PYGZus{}attention\PYGZus{}mask}\PYG{p}{(}\PYG{n}{block\PYGZus{}ids}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}
+\PYG{+w}{    }\PYG{l+s+sd}{\PYGZdq{}\PYGZdq{}\PYGZdq{}Build [L, L] mask where 1 means allowed attention.}
+
+\PYG{l+s+sd}{    This is stricter than a normal BERT mask. Normal BERT allows every token to}
+\PYG{l+s+sd}{    attend to every non\PYGZhy{}padding token. Here we additionally forbid cross\PYGZhy{}option}
+\PYG{l+s+sd}{    attention.}
+
+\PYG{l+s+sd}{    Rule:}
+\PYG{l+s+sd}{      allow(i, j) iff block\PYGZus{}i == 0 or block\PYGZus{}j == 0 or block\PYGZus{}i == block\PYGZus{}j}
+
+\PYG{l+s+sd}{    So prefix (0) is global context; option blocks are isolated from each other.}
+\PYG{l+s+sd}{    \PYGZdq{}\PYGZdq{}\PYGZdq{}}
+    \PYG{n}{b} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{n}{block\PYGZus{}ids}\PYG{p}{)}
+    \PYG{c+c1}{\PYGZsh{} [L,1] == [1,L] gives pairwise equality.}
+    \PYG{n}{same} \PYG{o}{=} \PYG{n}{b}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{n}{b}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}
+    \PYG{n}{prefix\PYGZus{}i} \PYG{o}{=} \PYG{n}{b}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}
+    \PYG{n}{prefix\PYGZus{}j} \PYG{o}{=} \PYG{n}{b}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}
+    \PYG{n}{allow} \PYG{o}{=} \PYG{n}{same} \PYG{o}{|} \PYG{n}{prefix\PYGZus{}i} \PYG{o}{|} \PYG{n}{prefix\PYGZus{}j}
+    \PYG{k}{return} \PYG{n}{allow}\PYG{o}{.}\PYG{n}{to}\PYG{p}{(}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{collate\PYGZus{}packed}\PYG{p}{(}\PYG{n}{records}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n}{Dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{object}\PYG{p}{]}\PYG{p}{]}\PYG{p}{,} \PYG{n}{pad\PYGZus{}token\PYGZus{}id}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{PackedBatch}\PYG{p}{:}
+    \PYG{n}{B} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{records}\PYG{p}{)}
+    \PYG{n}{Lmax} \PYG{o}{=} \PYG{n+nb}{max}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)} \PYG{k}{for} \PYG{n}{r} \PYG{o+ow}{in} \PYG{n}{records}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+    \PYG{n}{Kmax} \PYG{o}{=} \PYG{n+nb}{max}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}spans}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)} \PYG{k}{for} \PYG{n}{r} \PYG{o+ow}{in} \PYG{n}{records}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+
+    \PYG{n}{input\PYGZus{}ids} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{full}\PYG{p}{(}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{Lmax}\PYG{p}{)}\PYG{p}{,} \PYG{n}{pad\PYGZus{}token\PYGZus{}id}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{attention\PYGZus{}mask} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{Lmax}\PYG{p}{)}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{block\PYGZus{}mask} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{Lmax}\PYG{p}{,} \PYG{n}{Lmax}\PYG{p}{)}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{option\PYGZus{}spans} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{full}\PYG{p}{(}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{Kmax}\PYG{p}{,} \PYG{l+m+mi}{2}\PYG{p}{)}\PYG{p}{,} \PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{decide\PYGZus{}pos} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,}\PYG{p}{)}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{labels} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,}\PYG{p}{)}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{option\PYGZus{}keys}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{]}\PYG{p}{]} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+
+    \PYG{k}{for} \PYG{n}{i}\PYG{p}{,} \PYG{n}{r} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{records}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{ids} \PYG{o}{=} \PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+        \PYG{n}{L} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}
+        \PYG{n}{input\PYGZus{}ids}\PYG{p}{[}\PYG{n}{i}\PYG{p}{,} \PYG{p}{:}\PYG{n}{L}\PYG{p}{]} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+        \PYG{n}{attention\PYGZus{}mask}\PYG{p}{[}\PYG{n}{i}\PYG{p}{,} \PYG{p}{:}\PYG{n}{L}\PYG{p}{]} \PYG{o}{=} \PYG{l+m+mi}{1}
+        \PYG{n}{bm} \PYG{o}{=} \PYG{n}{make\PYGZus{}block\PYGZus{}attention\PYGZus{}mask}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{block\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+        \PYG{c+c1}{\PYGZsh{} Also forbid attention to padding positions.}
+        \PYG{n}{block\PYGZus{}mask}\PYG{p}{[}\PYG{n}{i}\PYG{p}{,} \PYG{p}{:}\PYG{n}{L}\PYG{p}{,} \PYG{p}{:}\PYG{n}{L}\PYG{p}{]} \PYG{o}{=} \PYG{n}{bm}
+        \PYG{n}{spans} \PYG{o}{=} \PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}spans}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+        \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{p}{(}\PYG{n}{s}\PYG{p}{,} \PYG{n}{e}\PYG{p}{)} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{spans}\PYG{p}{)}\PYG{p}{:}
+            \PYG{n}{option\PYGZus{}spans}\PYG{p}{[}\PYG{n}{i}\PYG{p}{,} \PYG{n}{k}\PYG{p}{,} \PYG{l+m+mi}{0}\PYG{p}{]} \PYG{o}{=} \PYG{n}{s}
+            \PYG{n}{option\PYGZus{}spans}\PYG{p}{[}\PYG{n}{i}\PYG{p}{,} \PYG{n}{k}\PYG{p}{,} \PYG{l+m+mi}{1}\PYG{p}{]} \PYG{o}{=} \PYG{n}{e}
+        \PYG{n}{decide\PYGZus{}pos}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]} \PYG{o}{=} \PYG{n+nb}{int}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decide\PYGZus{}pos}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+        \PYG{n}{labels}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]} \PYG{o}{=} \PYG{n+nb}{int}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+        \PYG{n}{option\PYGZus{}keys}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}keys}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+
+    \PYG{c+c1}{\PYGZsh{} Expand to [B, 1, L, L] if you want to pass as additive/extended mask.}
+    \PYG{c+c1}{\PYGZsh{} Here we keep [B, L, L] and convert in the model.}
+    \PYG{k}{return} \PYG{n}{PackedBatch}\PYG{p}{(}
+        \PYG{n}{input\PYGZus{}ids}\PYG{o}{=}\PYG{n}{input\PYGZus{}ids}\PYG{p}{,}
+        \PYG{n}{attention\PYGZus{}mask}\PYG{o}{=}\PYG{n}{attention\PYGZus{}mask}\PYG{p}{,}
+        \PYG{n}{block\PYGZus{}mask}\PYG{o}{=}\PYG{n}{block\PYGZus{}mask}\PYG{p}{,}
+        \PYG{n}{option\PYGZus{}spans}\PYG{o}{=}\PYG{n}{option\PYGZus{}spans}\PYG{p}{,}
+        \PYG{n}{decide\PYGZus{}pos}\PYG{o}{=}\PYG{n}{decide\PYGZus{}pos}\PYG{p}{,}
+        \PYG{n}{labels}\PYG{o}{=}\PYG{n}{labels}\PYG{p}{,}
+        \PYG{n}{option\PYGZus{}keys}\PYG{o}{=}\PYG{n}{option\PYGZus{}keys}\PYG{p}{,}
+    \PYG{p}{)}
+
+\PYG{c+c1}{\PYGZsh{} \PYGZhy{}\PYGZhy{}\PYGZhy{} Mode B: cross\PYGZhy{}encoder pairs \PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{build\PYGZus{}pair\PYGZus{}rows}\PYG{p}{(}\PYG{n}{example}\PYG{p}{:} \PYG{n}{DecisionExample}\PYG{p}{,} \PYG{n}{tokenizer}\PYG{p}{,} \PYG{o}{*}\PYG{p}{,} \PYG{n}{max\PYGZus{}length}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{256}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{List}\PYG{p}{[}\PYG{n}{Dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{object}\PYG{p}{]}\PYG{p}{]}\PYG{p}{:}
+\PYG{+w}{    }\PYG{l+s+sd}{\PYGZdq{}\PYGZdq{}\PYGZdq{}Build one input row per option.}
+
+\PYG{l+s+sd}{    Layout:}
+\PYG{l+s+sd}{        [CLS] state question [SEP] option\PYGZus{}key option\PYGZus{}desc [SEP]}
+
+\PYG{l+s+sd}{    This is the easiest correct baseline. Each option is scored independently, so}
+\PYG{l+s+sd}{    there is no cross\PYGZhy{}option leakage by construction. The cost is K encoder passes}
+\PYG{l+s+sd}{    per question (or K rows in a batch).}
+\PYG{l+s+sd}{    \PYGZdq{}\PYGZdq{}\PYGZdq{}}
+    \PYG{n}{state} \PYG{o}{=} \PYG{n}{sanitize}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{state}\PYG{p}{)}
+    \PYG{n}{question} \PYG{o}{=} \PYG{n}{sanitize}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{question}\PYG{p}{)}
+    \PYG{n}{rows} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{n}{keys} \PYG{o}{=} \PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{options}\PYG{o}{.}\PYG{n}{keys}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+    \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{p}{(}\PYG{n}{key}\PYG{p}{,} \PYG{n}{desc}\PYG{p}{)} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{options}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{left} \PYG{o}{=} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{state}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{question}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}
+        \PYG{n}{right} \PYG{o}{=} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{sanitize}\PYG{p}{(}\PYG{n+nb}{str}\PYG{p}{(}\PYG{n}{key}\PYG{p}{)}\PYG{p}{)}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{sanitize}\PYG{p}{(}\PYG{n+nb}{str}\PYG{p}{(}\PYG{n}{desc}\PYG{p}{)}\PYG{p}{)}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}
+        \PYG{c+c1}{\PYGZsh{} Manual [CLS] left [SEP] right [SEP] to keep dry\PYGZhy{}run tokenizer simple.}
+        \PYG{n}{ids} \PYG{o}{=} \PYG{p}{(}
+            \PYG{p}{[}\PYG{n}{tokenizer}\PYG{o}{.}\PYG{n}{cls\PYGZus{}token\PYGZus{}id}\PYG{p}{]}
+            \PYG{o}{+} \PYG{n}{tokenizer}\PYG{p}{(}\PYG{n}{left}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+            \PYG{o}{+} \PYG{p}{[}\PYG{n}{tokenizer}\PYG{o}{.}\PYG{n}{sep\PYGZus{}token\PYGZus{}id}\PYG{p}{]}
+            \PYG{o}{+} \PYG{n}{tokenizer}\PYG{p}{(}\PYG{n}{right}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+            \PYG{o}{+} \PYG{p}{[}\PYG{n}{tokenizer}\PYG{o}{.}\PYG{n}{sep\PYGZus{}token\PYGZus{}id}\PYG{p}{]}
+        \PYG{p}{)}
+        \PYG{k}{if} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{max\PYGZus{}length}\PYG{p}{:}
+            \PYG{n}{ids} \PYG{o}{=} \PYG{n}{ids}\PYG{p}{[}\PYG{p}{:}\PYG{n}{max\PYGZus{}length}\PYG{p}{]}
+        \PYG{n}{rows}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{ids}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}index}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{k}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{keys}\PYG{o}{.}\PYG{n}{index}\PYG{p}{(}\PYG{n}{example}\PYG{o}{.}\PYG{n}{answer}\PYG{p}{)}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{num\PYGZus{}options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{keys}\PYG{p}{)}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{rows}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{collate\PYGZus{}pairs}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n}{Dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{object}\PYG{p}{]}\PYG{p}{]}\PYG{p}{,} \PYG{n}{pad\PYGZus{}token\PYGZus{}id}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{PairBatch}\PYG{p}{:}
+    \PYG{n}{Bk} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{)}
+    \PYG{n}{Lmax} \PYG{o}{=} \PYG{n+nb}{max}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)} \PYG{k}{for} \PYG{n}{r} \PYG{o+ow}{in} \PYG{n}{rows}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+    \PYG{n}{input\PYGZus{}ids} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{full}\PYG{p}{(}\PYG{p}{(}\PYG{n}{Bk}\PYG{p}{,} \PYG{n}{Lmax}\PYG{p}{)}\PYG{p}{,} \PYG{n}{pad\PYGZus{}token\PYGZus{}id}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{attention\PYGZus{}mask} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{p}{(}\PYG{n}{Bk}\PYG{p}{,} \PYG{n}{Lmax}\PYG{p}{)}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{option\PYGZus{}index} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{p}{(}\PYG{n}{Bk}\PYG{p}{,}\PYG{p}{)}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{n}{example\PYGZus{}index} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{p}{(}\PYG{n}{Bk}\PYG{p}{,}\PYG{p}{)}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{c+c1}{\PYGZsh{} Infer example boundaries from contiguous option\PYGZus{}index reset not needed here;}
+    \PYG{c+c1}{\PYGZsh{} caller passes rows grouped by example and we reconstruct labels per example.}
+    \PYG{c+c1}{\PYGZsh{} For simplicity this reference assumes rows are for one batch of examples in order.}
+    \PYG{n}{labels\PYGZus{}by\PYGZus{}example}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{n}{num\PYGZus{}options}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{n}{current\PYGZus{}example} \PYG{o}{=} \PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}
+    \PYG{n}{seen} \PYG{o}{=} \PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}
+    \PYG{k}{for} \PYG{n}{i}\PYG{p}{,} \PYG{n}{r} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{ids} \PYG{o}{=} \PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}  \PYG{c+c1}{\PYGZsh{} type: ignore[assignment]}
+        \PYG{n}{L} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}
+        \PYG{n}{input\PYGZus{}ids}\PYG{p}{[}\PYG{n}{i}\PYG{p}{,} \PYG{p}{:}\PYG{n}{L}\PYG{p}{]} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+        \PYG{n}{attention\PYGZus{}mask}\PYG{p}{[}\PYG{n}{i}\PYG{p}{,} \PYG{p}{:}\PYG{n}{L}\PYG{p}{]} \PYG{o}{=} \PYG{l+m+mi}{1}
+        \PYG{n}{oi} \PYG{o}{=} \PYG{n+nb}{int}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}index}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+        \PYG{n}{option\PYGZus{}index}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]} \PYG{o}{=} \PYG{n}{oi}
+        \PYG{k}{if} \PYG{n}{oi} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{:}
+            \PYG{n}{current\PYGZus{}example} \PYG{o}{+}\PYG{o}{=} \PYG{l+m+mi}{1}
+            \PYG{n}{labels\PYGZus{}by\PYGZus{}example}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n+nb}{int}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+            \PYG{n}{num\PYGZus{}options}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n+nb}{int}\PYG{p}{(}\PYG{n}{r}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{num\PYGZus{}options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} type: ignore[arg\PYGZhy{}type]}
+        \PYG{n}{example\PYGZus{}index}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]} \PYG{o}{=} \PYG{n}{current\PYGZus{}example}
+    \PYG{n}{labels} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{n}{labels\PYGZus{}by\PYGZus{}example}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{long}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{PairBatch}\PYG{p}{(}
+        \PYG{n}{input\PYGZus{}ids}\PYG{o}{=}\PYG{n}{input\PYGZus{}ids}\PYG{p}{,}
+        \PYG{n}{attention\PYGZus{}mask}\PYG{o}{=}\PYG{n}{attention\PYGZus{}mask}\PYG{p}{,}
+        \PYG{n}{option\PYGZus{}index}\PYG{o}{=}\PYG{n}{option\PYGZus{}index}\PYG{p}{,}
+        \PYG{n}{example\PYGZus{}index}\PYG{o}{=}\PYG{n}{example\PYGZus{}index}\PYG{p}{,}
+        \PYG{n}{labels}\PYG{o}{=}\PYG{n}{labels}\PYG{p}{,}
+        \PYG{n}{num\PYGZus{}options}\PYG{o}{=}\PYG{n}{num\PYGZus{}options}\PYG{p}{,}
+    \PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Скрипт содержит оба режима, tiny tokenizer для dry-run и маленький BERT backbone без скачивания весов. Важно читать его не как «готовый тренер для Laya», а как карту инвариантов.
+
+\section{Mode B: cross-encoder pairs}
+
+Mode B проще всего понять по форме входа. Для одного тикета и трёх вариантов получается три строки:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+row 0: [CLS] state question [SEP] billing: Payments and refunds [SEP]
+row 1: [CLS] state question [SEP] shipping: Delivery problems [SEP]
+row 2: [CLS] state question [SEP] access: Login and account access [SEP]
+\end{Verbatim}
+\end{kevcodebox}
+
+Каждая строка получает независимый score. Потом scores собираются в один вектор логитов длины \texttt{K} и проходят через \texttt{softmax}.
+
+В коде это выглядит как \texttt{PairBatch}:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nd}{@dataclass}
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{PairBatch}\PYG{p}{:}
+    \PYG{n}{input\PYGZus{}ids}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}      \PYG{c+c1}{\PYGZsh{} [B*K, L]}
+    \PYG{n}{attention\PYGZus{}mask}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}} \PYG{c+c1}{\PYGZsh{} [B*K, L]}
+    \PYG{n}{option\PYGZus{}index}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}   \PYG{c+c1}{\PYGZsh{} [B*K]}
+    \PYG{n}{example\PYGZus{}index}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}  \PYG{c+c1}{\PYGZsh{} [B*K]}
+    \PYG{n}{labels}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{torch.Tensor}\PYG{l+s+s2}{\PYGZdq{}}         \PYG{c+c1}{\PYGZsh{} [B]}
+    \PYG{n}{num\PYGZus{}options}\PYG{p}{:} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+Обратите внимание на форму \texttt{{[}B*K,\ L{]}}. Мы не делаем магический «вектор вариантов» внутри одной строки; мы просто складываем все пары в батч. Для батча из \texttt{B=2} примеров по \texttt{K=3} варианта:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+input\PYGZus{}ids      : [6, L]
+attention\PYGZus{}mask : [6, L]
+example\PYGZus{}index  : [0, 0, 0, 1, 1, 1]
+option\PYGZus{}index   : [0, 1, 2, 0, 1, 2]
+labels         : [2]
+\end{Verbatim}
+\end{kevcodebox}
+
+Дальше encoder возвращает \texttt{{[}6,\ L,\ H{]}}. Для скоринга можно взять \texttt{{[}CLS{]}} или pool по токенам option/state. Скрипт показывает простой pooled representation и линейный scorer:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+hidden   : [B*K, L, H]
+pooled   : [B*K, H]
+score    : [B*K, 1] / [B*K]
+reshape  : [B, K]
+softmax  : [B, K]
+\end{Verbatim}
+\end{kevcodebox}
+
+Плюс режима B --- отсутствие утечек между вариантами. Минус --- стоимость. Если у вас 30 вариантов и 10 тысяч примеров, вы прогоняете encoder 300 тысяч раз за эпоху, если не батчите аккуратно. Для Laya с контекстом 512 это может быть нормально; для длинных option-списков уже больно.
+
+\begin{kevcallout}{Практика}{practice}
+Mode B удобно использовать как эталон корректности. Даже если целевой продакшен-режим будет packed, сначала сделайте pair-версию и сравните ответы на небольшом наборе. Если packed даёт другой результат, вы сразу знаете, что смотреть на маску.
+\end{kevcallout}
+
+\section{Mode A: packed sequence и block mask}
+
+Mode A пытается получить преимущество decoder-style packed-прохода: один encoder pass на все варианты. Но из-за bidirectional attention нужно явно запретить cross-option чтение.
+
+Скрипт строит такую раскладку:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[CLS] state question [SEP] [OPT] billing ... [SEP] [OPT] shipping ... [SEP] ... [DECIDE]
+\end{Verbatim}
+\end{kevcodebox}
+
+И параллельно массив \texttt{block\_ids}:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+tokens:    [CLS] state question [SEP] [OPT] billing ... [SEP] [OPT] shipping ... [SEP] [DECIDE]
+block\PYGZus{}ids:   0     0      0      0     1      1    ...   1     2      2     ...   2      0
+\end{Verbatim}
+\end{kevcodebox}
+
+Block mask разрешает внимание только по правилу:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{allow}\PYG{p}{(}\PYG{n}{i}\PYG{p}{,} \PYG{n}{j}\PYG{p}{)} \PYG{o}{=} \PYG{n}{same\PYGZus{}block} \PYG{o+ow}{or} \PYG{n}{prefix\PYGZus{}i} \PYG{o+ow}{or} \PYG{n}{prefix\PYGZus{}j}
+\end{Verbatim}
+\end{kevcodebox}
+
+То есть prefix/global блок (\texttt{0}) виден всем, а option-блок видит только себя и prefix. Два разных option-блока друг друга не видят.
+
+В матричном виде для prefix и двух вариантов:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+             keys →
+           P  P  O1 O1 O2 O2 D
+         P 1  1  1  1  1  1  1
+         P 1  1  1  1  1  1  1
+       O1 1  1  1  1  0  0  1
+       O1 1  1  1  1  0  0  1
+       O2 1  1  0  0  1  1  1
+       O2 1  1  0  0  1  1  1
+       D  1  1  1  1  1  1  1
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{P} --- prefix, \texttt{O1/O2} --- option spans, \texttt{D} --- decision marker. Нули в правом верхнем и левом нижнем углах option-блоков --- это и есть изоляция.
+
+Эта маска принципиально отличается от обычной BERT-маски. Обычная маска отвечает только на вопрос «это padding или реальный токен?». Здесь нужен второй уровень: «может ли этот реальный токен смотреть на тот реальный токен?».
+
+\section{Shapes и pooling в packed-режиме}
+
+После коллации packed batch даёт:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+input\PYGZus{}ids      : [B, L]
+attention\PYGZus{}mask : [B, L]
+block\PYGZus{}mask     : [B, 1, L, L]    \PYGZsh{} или [B, L, L] перед broadcast
+option\PYGZus{}spans   : [B, K, 2]
+decide\PYGZus{}pos     : [B]
+labels         : [B]
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{option\_spans} хранит начало и конец каждого option span. Это удобно, когда вы хотите усреднить hidden states варианта, а не брать один токен. В decoder-скрипте мы брали позицию \texttt{\textless{}/opt\textgreater{}}; в encoder-варианте допустимы оба подхода.
+
+Вариант 1: взять hidden state на конце span.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+hidden        : [B, L, H]
+opt\PYGZus{}end       : [B, K]
+option\PYGZus{}states : [B, K, H]
+\end{Verbatim}
+\end{kevcodebox}
+
+Вариант 2: mean-pool по span.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+for each option span [s, e]:
+    option\PYGZus{}state = mean(hidden[:, s:e+1, :])
+\end{Verbatim}
+\end{kevcodebox}
+
+Для encoder-а mean-pool часто оказывается естественным, потому что у bidirectional модели нет «последнего токена, который увидел всё справа». Но это не догма. Если вы используете специальный option marker и block mask, брать marker тоже можно.
+
+Дальше pointer head работает так же, как у decoder-а:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+decide\PYGZus{}state  : [B, H]
+option\PYGZus{}states : [B, K, H]
+q             : [B, Dp]
+k             : [B, K, Dp]
+logits        : [B, K]
+\end{Verbatim}
+\end{kevcodebox}
+
+То есть encoder меняет способ получить \texttt{hidden\ states}, но не обязан менять scoring-голову.
+
+\section{Laya как case study}
+
+Laya --- полезный ориентир, потому что она показывает другой край дизайна. Kev --- decoder/гибридный causal backbone с длинным контекстом и row-form для hybrid-слоёв. Laya --- компактная encoder-модель на ModernBERT-large.
+
+Что это означает на практике.
+
+\textbf{Контекст короткий.} У Laya \texttt{num\_ctx} 512 токенов. Это значит, что state нужно проектировать жёстко: фактуры, короткие поля, сжатые выдержки, а не «вот весь документ на 20 страниц». Любая попытка засунуть длинный документ закончится truncation.
+
+\textbf{Скорость и стоимость другие.} Маленький encoder может быть очень дешёвым на коротких запросах. В локальном probe из главы 2 Laya показала малую латентность на коротком prompt. Но этот результат нельзя переносить на длинные документы или на другой тип вопроса --- она просто их не принимает в том же виде.
+
+\textbf{Изоляция нужно проектировать явно.} У decoder-а каузальность помогает. У encoder-а вы обязаны сами выбрать pair-mode или корректную block mask.
+
+\textbf{Калибровка не бесплатна.} Компактная модель может быть уверенной и ошибаться. Для Laya, как и для любого другого decision-checkpoint, нужен внешний замер: accuracy, Brier/ECE, flip rate, latency на вашем workload.
+
+\begin{kevcallout}{Ловушка}{trap}
+Encoder с контекстом 512 не «немного хуже» на длинном документе. Он физически не видит тот кусок, который вы отрезали. Если важный факт оказался за пределами окна, модель будет уверенно выбирать ответ по оставшемуся тексту.
+\end{kevcallout}
+
+\section{Как собрать данные под encoder}
+
+Encoder особенно чувствителен к форме state. Хороший state для 512 токенов --- это не сырой лог, а короткая нормализованная запись.
+
+Плохой вариант:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state = весь email thread + подписи + история переписки + юридический футер
+\end{Verbatim}
+\end{kevcodebox}
+
+Лучше:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state = \PYGZob{}
+  \PYGZdq{}channel\PYGZdq{}: \PYGZdq{}email\PYGZdq{},
+  \PYGZdq{}customer\PYGZus{}tier\PYGZdq{}: \PYGZdq{}pro\PYGZdq{},
+  \PYGZdq{}subject\PYGZdq{}: \PYGZdq{}Charged twice\PYGZdq{},
+  \PYGZdq{}body\PYGZdq{}: \PYGZdq{}I see two charges for order \PYGZsh{}4411. Please refund one.\PYGZdq{},
+  \PYGZdq{}days\PYGZus{}since\PYGZus{}order\PYGZdq{}: 2
+\PYGZcb{}
+\end{Verbatim}
+\end{kevcodebox}
+
+Такой state легче укладывается в контекст и даёт модели стабильные поля. Те же правила полезны и для decoder-моделей, но для encoder-а они часто решают, будет ли задача вообще помещаться.
+
+Для обучения держите тот же контракт, что и для serving:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}subject\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Charged twice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}body\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}I see two charges for order \PYGZsh{}4411.\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}team\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team should handle this ticket?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Payments and refunds\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Delivery problems\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}label\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}billing\PYGZdq{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если вы тренируете pair-mode, запись можно развернуть в \texttt{K} примеров. Если тренируете packed-mode, запись превращается в одну последовательность с block mask. Но исходная логическая запись должна быть одна и та же.
+
+\section{Частые ошибки}
+
+\textbf{Ошибка 1: забыли block mask.} В packed-mode encoder увидит все варианты сразу и будет принимать решение, сравнивая их как единый текст. Иногда это даже даёт хорошую accuracy, но ломает изоляцию и делает вероятности зависимыми от порядка/набора вариантов.
+
+\textbf{Ошибка 2: выбрали неверный pooling.} Для \texttt{{[}CLS{]}}-pooling всё работает, пока вы не поменяете шаблон и не забудете, что решение должно зависеть от конкретного option span. Для span-pooling легко ошибиться на off-by-one в границах.
+
+\textbf{Ошибка 3: переполнили 512 токенов.} У ModernBERT/Laya это обрезание особенно быстро. Проверяйте длину до обучения.
+
+\textbf{Ошибка 4: сравнили encoder и decoder на чужих числах.} Encoder может выиграть по latency на коротком state и проиграть по accuracy на длинном документе. Это не противоречие, а разные рабочие точки.
+
+\textbf{Ошибка 5: обучили head, но не проверили calibration.} Pointer/logit head легко становится overconfident на маленьком датасете. Смотрите Brier, ECE и coverage@risk, а не только accuracy.
+
+\section{Минимальный план эксперимента}
+
+Если у вас есть encoder checkpoint и 500--5000 размеченных примеров, разумный порядок такой:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Соберите записи в System One-совместимом виде.
+\item
+  Сделайте pair-mode baseline без сложной mask-магии.
+\item
+  Замерьте accuracy, Brier, latency, max token length.
+\item
+  Если latency упирается в \texttt{K}, реализуйте packed-mode с block mask.
+\item
+  Сравните pair и packed на одинаковых строках.
+\item
+  Только после этого усложняйте head, pooling или дообучение backbone.
+\end{enumerate}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} учебный dry\PYGZhy{}run}
+python3\PYG{+w}{ }book/code/python/encoder\PYGZus{}decision.py\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dry\PYGZhy{}run
+python3\PYG{+w}{ }book/code/python/encoder\PYGZus{}decision.py\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dry\PYGZhy{}run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}mode\PYG{+w}{ }pairs
+
+\PYG{c+c1}{\PYGZsh{} существующие тесты Kev полезны как ориентир по инвариантам формы/масок}
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }pytest\PYG{+w}{ }tests/test\PYGZus{}unit.py\PYG{+w}{ }\PYGZhy{}q
+\end{Verbatim}
+\end{kevcodebox}
+
+Для Laya практический критерий прост: если ваш \texttt{state\ +\ question\ +\ options} стабильно укладывается в 512 токенов и задача текстовая, encoder-путь стоит попробовать. Если нужен длинный контекст, изображения, сложная композиция вопросов или большой option-set, decoder/hybrid путь обычно будет гибче.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Запустите \texttt{encoder\_decision.py} в режимах \texttt{packed} и \texttt{pairs}. Сравните, какие тензоры создаются до encoder forward.
+\item
+  Нарисуйте block mask для одного примера с тремя вариантами. Проверьте, что \texttt{option\ 1} не может смотреть на \texttt{option\ 2}, но может смотреть на prefix.
+\item
+  Возьмите задачу с \texttt{state} длиной 900 токенов и объясните, что произойдёт с Laya. Предложите два способа уменьшить вход без утечки правильного ответа.
+\item
+  Реализуйте на бумаге схему pair-mode для \texttt{noul}, \texttt{choice} и \texttt{score}. Чем будет отличаться только «упаковка» labels?
+\item
+  Сравните pair-mode и packed-mode по стоимости при \texttt{K=2}, \texttt{K=10}, \texttt{K=50}. В каком месте packed-mode перестаёт быть просто оптимизацией и становится источником багов?
+\item
+  Возьмите 100 реальных запросов и измерьте долю примеров, которые не помещаются в 512 токенов после рендеринга. Какой порог вы бы поставили перед внедрением encoder-модели?
+\item
+  Объясните, почему хороший результат на коротких классификационных задачах не гарантирует хороший результат на длинных policy-документах.
+\end{enumerate}

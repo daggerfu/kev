@@ -1,0 +1,382 @@
+Локальный запуск отвечает на вопрос «работает ли модель». Деплой отвечает на другой: «что происходит в понедельник в девять утра, когда двадцать клиентов присылают тикеты одновременно, а контейнер только что проснулся». Между этими вопросами лежит всё, что делает сервер продуктом: адрес, авторизация, прогрев, телеметрия, стоимость и откат.
+
+В этой главе модель уже обучена и откалибрована. Речь только о том, как её выставить наружу и не потерять контроль.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../docs/kev-benchmark.png}
+\caption{Пример опубликованного benchmark-графика Kev (качество/скорость зависят от размера модели и GPU; источник: docs/).}
+\end{figure}
+
+\section{Что именно вы деплоите}
+
+В отличие от генеративной модели, у Kev нет «сервинга инференса» в привычном смысле: нет KV-кэша диалога, нет стриминга, нет шаблонов чата. Есть один процесс, который держит в памяти базовую модель, LoRA, pointer head и токенизатор, и отвечает на \texttt{POST\ /v1/systemone}.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Что
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где живёт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Меняется ли
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Веса базы & Hugging Face Hub или диск & только с новым чекпоинтом \\
+LoRA и \texttt{head.pt} & тот же чекпоинт & только с новым релизом \\
+Температура & \texttt{head.pt}, переопределяется \texttt{KEV\_TEMPERATURE} & при калибровке \\
+Код сервера & образ контейнера & при обновлении Kev \\
+Настройки & переменные окружения & при деплое \\
+\end{longtable}
+
+Четыре вещи надо зафиксировать в одном месте: версию образа, имя чекпоинта, температуру и форму \texttt{state}. Всё остальное --- производные. Если версия образа «latest», а чекпоинт «kev-4b», вы не сможете ответить на вопрос, почему вчера ответы были другие.
+
+\section{Один процесс и его границы}
+
+\texttt{kev.serve} поднимает FastAPI и один поток модели:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Внутри --- \texttt{uvicorn.run(app,\ host="127.0.0.1",\ port=8009)}. Обратите внимание на адрес: по умолчанию сервер слушает только localhost. Для ноутбука и playground это правильно, для контейнера --- нет. В Docker или на удалённой машине нужен \texttt{0.0.0.0}, а \texttt{kev.serve} не принимает \texttt{-\/-host}. Поэтому в контейнере запускают небольшой входной файл:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} serve\PYGZus{}container.py}
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{os}
+
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{uvicorn}
+
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{checkpoint}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Checkpoint}\PYG{p}{,} \PYG{n}{LoadOptions}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{serve}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Server}\PYG{p}{,} \PYG{n}{app}
+
+\PYG{n}{ck} \PYG{o}{=} \PYG{n}{Checkpoint}\PYG{p}{(}\PYG{n}{os}\PYG{o}{.}\PYG{n}{environ}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{KEV\PYGZus{}MODEL}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{jaredpalmer/kev\PYGZhy{}4b}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}
+\PYG{n}{tok}\PYG{p}{,} \PYG{n}{model} \PYG{o}{=} \PYG{n}{ck}\PYG{o}{.}\PYG{n}{load}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{LoadOptions}\PYG{o}{.}\PYG{n}{from\PYGZus{}env}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+\PYG{n}{app}\PYG{o}{.}\PYG{n}{state}\PYG{o}{.}\PYG{n}{server} \PYG{o}{=} \PYG{n}{Server}\PYG{p}{(}\PYG{n}{ck}\PYG{p}{,} \PYG{n}{tok}\PYG{p}{,} \PYG{n}{model}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+\PYG{n}{uvicorn}\PYG{o}{.}\PYG{n}{run}\PYG{p}{(}\PYG{n}{app}\PYG{p}{,} \PYG{n}{host}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{0.0.0.0}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{port}\PYG{o}{=}\PYG{n+nb}{int}\PYG{p}{(}\PYG{n}{os}\PYG{o}{.}\PYG{n}{environ}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{PORT}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{p}{,} \PYG{n}{workers}\PYG{o}{=}\PYG{l+m+mi}{1}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{workers=1} --- не ошибка и не экономия. Модель занимает GPU целиком, второй процесс либо не влезет в память, либо будет драться за ту же карту. Масштабирование идёт репликами контейнера, а не воркерами внутри одного.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{-\/-workers\ 4} в uvicorn загрузит четыре копии весов и четыре потока модели. На 4B это четыре раза по несколько гигабайт и падение с OOM; на 27B --- просто падение. Один процесс на GPU.
+\end{kevcallout}
+
+\section{Минимальный Dockerfile}
+
+Образ должен содержать \texttt{kev}, зависимости extra \texttt{serve} и ничего лишнего. Модель лучше скачивать не в момент старта, а заранее --- в образ или в том, который монтируется.
+
+\begin{kevcodebox}{Dockerfile}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{FROM}\PYG{+w}{ }\PYG{l+s}{nvidia/cuda:12.8.1\PYGZhy{}runtime\PYGZhy{}ubuntu24.04}
+
+\PYG{k}{RUN}\PYG{+w}{ }apt\PYGZhy{}get\PYG{+w}{ }update\PYG{+w}{ }\PYG{o}{\PYGZam{}\PYGZam{}}\PYG{+w}{ }apt\PYGZhy{}get\PYG{+w}{ }install\PYG{+w}{ }\PYGZhy{}y\PYG{+w}{ }\PYGZhy{}\PYGZhy{}no\PYGZhy{}install\PYGZhy{}recommends\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{    }python3.13\PYG{+w}{ }curl\PYG{+w}{ }ca\PYGZhy{}certificates\PYG{+w}{ }\PYG{o}{\PYGZam{}\PYGZam{}}\PYG{+w}{ }rm\PYG{+w}{ }\PYGZhy{}rf\PYG{+w}{ }/var/lib/apt/lists/*
+\PYG{k}{COPY}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}from\PYG{o}{=}ghcr.io/astral\PYGZhy{}sh/uv:latest\PYG{+w}{ }/uv\PYG{+w}{ }/usr/local/bin/uv
+
+\PYG{k}{WORKDIR}\PYG{+w}{ }\PYG{l+s}{/app}
+\PYG{k}{COPY}\PYG{+w}{ }pyproject.toml\PYG{+w}{ }uv.lock\PYG{+w}{ }./
+\PYG{k}{RUN}\PYG{+w}{ }uv\PYG{+w}{ }sync\PYG{+w}{ }\PYGZhy{}\PYGZhy{}frozen\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}no\PYGZhy{}dev
+\PYG{k}{COPY}\PYG{+w}{ }kev\PYG{+w}{ }./kev
+\PYG{k}{COPY}\PYG{+w}{ }serve\PYGZus{}container.py\PYG{+w}{ }./serve\PYGZus{}container.py
+
+\PYG{k}{ENV}\PYG{+w}{ }\PYG{n+nv}{HF\PYGZus{}HOME}\PYG{o}{=}/hf\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}DTYPE}\PYG{o}{=}bf16\PYG{+w}{ }\PYG{n+nv}{PORT}\PYG{o}{=}\PYG{l+m}{8009}
+\PYG{k}{EXPOSE}\PYG{+w}{ }\PYG{l+s}{8009}
+\PYG{k}{CMD}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}uv\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}run\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}\PYGZhy{}\PYGZhy{}no\PYGZhy{}sync\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}python\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}serve\PYGZus{}container.py\PYGZdq{}}\PYG{p}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{-\/-no-sync} важен: окружение уже собрано на этапе сборки, и на старте не нужно ничего резолвить. Если оставить обычный \texttt{uv\ run}, контейнер будет проверять lock-файл при каждом запуске и может полезть в сеть.
+
+Веса в образ не кладут: 4B --- это несколько гигабайт, 27B --- десятки. Их скачивает \texttt{Checkpoint} при первом старте в \texttt{HF\_HOME}, а \texttt{HF\_HOME} монтируют как том. Тогда холодный старт платит за скачивание один раз, а не при каждом перезапуске.
+
+\section{Выбор GPU}
+
+GPU выбирается по модели и по нагрузке, а не по цене за час. Числа ниже --- из таблицы Serving Performance в README, источник --- \texttt{runs/serve-*} и \texttt{runs/fused-27b-*}; это медиана модельного времени на коротком тексте с шестью вопросами и пропускная способность при 64 клиентах.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+GPU
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+\$/ч
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+6 вопросов, новый текст
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Запросов/с, 64 клиента
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Kev-0.8B & L4 & 0.80 & 22.7 мс & 62.8 \\
+Kev-4B & L40S & 1.95 & 41.5 мс & 51.4 \\
+Kev-4B & H100 & 3.95 & 18.1 мс & 100.8 \\
+Kev-9B & L40S & 1.95 & 66.4 мс & 32.7 \\
+Kev-9B & H100 & 3.95 & 24.0 мс & 79.5 \\
+Kev-27B & B200 & 6.25 & 46.5 мс & 44.2 \\
+Kev-27B & H200 & 4.54 & 65.5 мс & 30.3 \\
+Kev-27B & H100 & 3.95 & 75.0 мс & 28.9 \\
+\end{longtable}
+
+Две вещи в этой таблице неочевидны. Первая: L4 достаточен для 0.8B, но слишком медленный для 4B --- не по памяти, а по вычислению. Вторая: 27B под нагрузкой упирается в вычисление, поэтому B200, H200 и H100 дают близкую стоимость на запрос, хотя цена за час различается в полтора раза. Экономить на карте для 27B бессмысленно: вы платите временем.
+
+Память тоже важна: 9B занимает около 17 ГБ, 27B --- 55 ГБ весов и около 66 ГБ с буферами батча. На карте с 48 ГБ 27B не запустится, даже если по цене она привлекательнее.
+
+\section{Modal: один файл и одна команда}
+
+Из репозитория Kev выставляется через \texttt{skills/kev-deploy/scripts/kev\_serve.py}:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+pip\PYG{+w}{ }install\PYG{+w}{ }modal\PYG{+w}{ }\PYG{o}{\PYGZam{}\PYGZam{}}\PYG{+w}{ }modal\PYG{+w}{ }setup
+\PYG{n+nv}{KEV\PYGZus{}API\PYGZus{}KEY}\PYG{o}{=}\PYG{k}{\PYGZdl{}(}openssl\PYG{+w}{ }rand\PYG{+w}{ }\PYGZhy{}hex\PYG{+w}{ }\PYG{l+m}{24}\PYG{k}{)}\PYG{+w}{ }modal\PYG{+w}{ }deploy\PYG{+w}{ }skills/kev\PYGZhy{}deploy/scripts/kev\PYGZus{}serve.py
+curl\PYG{+w}{ }\PYGZhy{}L\PYG{+w}{ }\PYGZhy{}\PYGZhy{}max\PYGZhy{}time\PYG{+w}{ }\PYG{l+m}{900}\PYG{+w}{ }https://\PYGZlt{}workspace\PYGZgt{}\PYGZhy{}\PYGZhy{}kev\PYGZhy{}api.modal.run/v1/models\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{authorization: Bearer }\PYG{n+nv}{\PYGZdl{}KEV\PYGZus{}API\PYGZus{}KEY}\PYG{l+s+s2}{\PYGZdq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{KEV\_MODEL} выбирает чекпоинт, \texttt{KEV\_GPU} переопределяет список карт, \texttt{KEV\_MIN\_CONTAINERS=1} держит контейнер тёплым. По умолчанию приложение масштабируется до нуля после пяти минут простоя, и следующий запрос платит холодный старт: скачивание весов, компиляцию fused-ядер и захват CUDA-графов. Первый запрос после простоя может ждать минуты.
+
+У Modal есть свой лимит на время веб-запроса: если холодный старт занимает больше 150 секунд, клиент получает HTTP 303 на URL результата. Поэтому в примерах стоит \texttt{curl\ -L} --- без него вы увидите редирект вместо ответа.
+
+Внутри контейнера запросы не выполняются параллельно: они попадают в очередь, а поток модели собирает их в батч до 64. Отсюда пропускная способность «40--50 запросов/с на веб-эндпоинте» и около сотни на экспериментальном прямом HTTP-сервере при 64 конкурентных клиентах. Число одновременных входов контейнера (\texttt{target\_inputs=32}) --- это про очередь, а не про параллельные forward.
+
+\section{HF Space и ZeroGPU}
+
+Space в репозитории --- это Gradio-демо, а не продакшен. Но у него есть два урока, которые пригодятся в любом деплое.
+
+Первый: на ZeroGPU \texttt{import\ spaces} должен стоять до \texttt{torch}. Порядок импортов здесь --- не стиль, а условие работы: библиотека перехватывает управление GPU.
+
+Второй: модель загружают на CPU в fp32, а потом один раз переносят на \texttt{cuda}:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{spaces}          \PYG{c+c1}{\PYGZsh{} первым}
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{checkpoint}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Checkpoint}\PYG{p}{,} \PYG{n}{LoadOptions}
+
+\PYG{n}{ck} \PYG{o}{=} \PYG{n}{Checkpoint}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{jaredpalmer/kev\PYGZhy{}4b}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n}{tok}\PYG{p}{,} \PYG{n}{model} \PYG{o}{=} \PYG{n}{ck}\PYG{o}{.}\PYG{n}{load}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cpu}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{LoadOptions}\PYG{p}{(}\PYG{n}{attn}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{sdpa}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{temperature}\PYG{o}{=}\PYG{l+m+mf}{1.0}\PYG{p}{)}\PYG{p}{)}
+\PYG{n}{model}\PYG{o}{.}\PYG{n}{device} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{model}\PYG{o}{.}\PYG{n}{to}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+fp32 на CPU --- это точный путь, которым посчитаны опубликованные числа. Загрузка сразу на GPU в bf16 сэкономила бы память, но дала бы другие вероятности. Для демо это допустимо, для сравнения с отчётом --- нет.
+
+Публикация Space идёт через \texttt{scripts/publish\_space.sh}: он собирает \texttt{space/} и три модуля \texttt{kev} в один коммит. Если вы поменяли \texttt{kev/api.py}, \texttt{kev/model.py} или \texttt{kev/checkpoint.py}, Space не подхватит изменение до повторной публикации. Это классическая ловушка «локально работает, в демо старое поведение».
+
+\section{HTTPS, авторизация и сеть}
+
+Bearer-авторизация включается переменной \texttt{KEV\_API\_KEY}. Без неё сервер открыт: подходит для localhost, не подходит для публичного адреса. Ключ сравнивается через \texttt{hmac.compare\_digest}, то есть устойчиво к атаке по времени.
+
+TLS на самом сервере не терминируется. Его ставят перед Kev: прокси, load balancer, платформа. Это правильно: uvicorn не должен заниматься сертификатами, а прокси умеет и HTTP/2, и ограничение размера тела, и защиту от медленных клиентов.
+
+CORS в \texttt{kev.serve} открыт на все origin. Это осознанное решение для локального playground, но в интернете оно означает, что любой сайт может отправить запрос к вашему серверу, если у него есть ключ. Ключ не должен попадать в браузерный код. Если нужен браузерный клиент, ставьте свой прокси, который держит ключ на сервере и ограничивает origin.
+
+\section{Health check и телеметрия}
+
+\texttt{GET\ /v1/models} --- не только список моделей, но и health check с телеметрией. Он показывает backend, dtype, температуру, состояние CUDA-графов, попадания в prefix cache и длину очереди. Проверять надо не «200 или нет», а конкретные поля:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что означает
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тревога
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{backend} & \texttt{torch} или \texttt{mlx} & не тот, что ожидали \\
+\texttt{dtype} & \texttt{bfloat16} или \texttt{float32} & fp32 там, где ждали bf16 \\
+\texttt{temperature} & применённая температура & не совпадает с релизом \\
+\texttt{prefix\_cache.hits/misses} & работает ли кэш & hits = 0 на повторяющемся трафике \\
+\texttt{batches.queued} & длина очереди & растёт и не падает \\
+\texttt{cuda\_graphs.failed} & сбои захвата & больше нуля \\
+\end{longtable}
+
+Health check должен иметь таймаут меньше, чем основной запрос. Иначе проверка сама станет узким местом и будет висеть в очереди вместе с трафиком.
+
+Логируйте на каждый запрос: \texttt{x-typesafe-request-id}, \texttt{latency\_ms}, \texttt{server-timing}, число вопросов, длину state в токенах и код ответа. Не логируйте сам state целиком, если в нём персональные данные; храните хэш и длину. Для разбора инцидента достаточно связать request id с ответом и метриками.
+
+\section{Холодный старт и прогрев}
+
+Холодный старт состоит из четырёх частей: скачать веса, собрать модель, скомпилировать ядра, захватить CUDA-графы. Первая часть решается томом, вторая --- неизбежна, третья и четвёртая --- прогревом.
+
+\texttt{kev\_serve.py} прогревается тремя запросами с state разной длины: одно предложение, четыре, шестнадцать. Это захватывает графы для типичных длин state до того, как придёт первый клиент. Остальные формы выполнятся eager один раз (десятки миллисекунд) и захватятся, когда сервер простаивает.
+
+Если ваш трафик начинается с документов на 6 000 токенов, прогревайте такими же. Иначе первый реальный запрос будет медленным и, что хуже, может попасть в момент, когда очередь уже выросла.
+
+\texttt{KEV\_MIN\_CONTAINERS=1} убирает холодный старт из критического пути ценой простаивающего контейнера. Для внутреннего инструмента это часто дешевле, чем минута ожидания у пользователя. Для демо с редкими запросами --- наоборот.
+
+\section{Масштабирование}
+
+Внутри контейнера масштабирование ограничено батчем и одним потоком модели. Снаружи --- числом реплик. Реплики не делят prefix cache: у каждой свой. Поэтому при десяти репликах и повторяющихся state кэш работает хуже, чем при одной.
+
+Три режима нагрузки:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Режим
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что растёт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Много коротких запросов & очередь & больше реплик, батч уже работает \\
+Мало длинных документов & время state & прогрев, prefix cache, меньше реплик \\
+Много вопросов на state & ветки & разбить запрос, кэш state \\
+\end{longtable}
+
+Не автоскейлите по CPU: процессорное время почти не связано с работой GPU. Скейлите по длине очереди и по p95 задержки. Если очередь стабильно больше нескольких батчей, добавление реплики поможет; если GPU загружен на 100\%, а очередь пуста, реплика не нужна.
+
+\section{Стоимость на миллион запросов}
+
+Формула простая: \texttt{\$/ч\ ×\ 1\ 000\ 000\ /\ (rps\ ×\ 3600)}. По числам из таблицы 22.4:
+
+\begin{longtable}[]{@{}lllll@{}}
+\toprule\noalign{}
+Модель & GPU & \$/ч & rps & \$ / 1M запросов \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Kev-0.8B & L4 & 0.80 & 62.8 & 3.5 \\
+Kev-4B & L40S & 1.95 & 51.4 & 10.5 \\
+Kev-4B & H100 & 3.95 & 100.8 & 10.9 \\
+Kev-9B & H100 & 3.95 & 79.5 & 13.8 \\
+Kev-27B & H200 & 4.54 & 30.3 & 41.6 \\
+\end{longtable}
+
+Это стоимость при полной загрузке и идеальном батче. В реальности реплика простаивает ночью и на пиках упирается в очередь. Считайте по средней утилизации: если GPU загружен на 20\%, делите rps на пять. Для бюджетного решения это важнее, чем выбор карты: разница между L40S и H100 на 4B --- четыре процента на запрос, а разница между 20\% и 60\% утилизации --- втрое.
+
+Сеть и холодный старт в формулу не входят. У Modal добавьте стоимость простоя, если держите \texttt{KEV\_MIN\_CONTAINERS=1}: контейнер с H100, работающий сутки без запросов, стоит почти сто долларов.
+
+\section{Rollout и rollback}
+
+Релиз --- это не «заменили образ». Это последовательность, в которой можно остановиться на любом шаге.
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Зафиксируйте версии.} Образ по тегу или digest, чекпоинт по \texttt{@revision}, температура из \texttt{head.pt}.
+\item
+  \textbf{Golden set.} 50--200 state с записанными ответами. Прогоните новый образ и сравните вероятности с допуском, а не на равенство.
+\item
+  \textbf{Shadow.} Отправьте копию реального трафика на новую реплику, не показывая ответы пользователям. Сравните распределение ответов и задержек.
+\item
+  \textbf{Canary.} 5--10\% трафика на новую версию. Смотрите долю низкой уверенности, ошибок и p95.
+\item
+  \textbf{Полный rollout.} Только после того, как canary не хуже baseline по выбранным метрикам.
+\item
+  \textbf{Rollback.} Старый образ и старый чекпоинт должны оставаться доступными. Откат --- это смена тега, а не пересборка.
+\end{enumerate}
+
+Откатывать модель и код надо вместе: чекпоинт без совместимого \texttt{kev} может не загрузиться, а новый \texttt{kev} со старым \texttt{head.pt} --- прочитать температуру не так, как ожидалось.
+
+\begin{kevcallout}{Практика}{practice}
+Проверьте откат до первого релиза. Поднимите предыдущую версию, прогоните golden set, убедитесь, что она отвечает. Откат, который никогда не репетировали, обычно не работает.
+\end{kevcallout}
+
+\section{Чек-лист перед публичным адресом}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \texttt{KEV\_API\_KEY} задан, ключ не в браузере и не в репозитории.
+\item
+  TLS терминируется прокси, сервер не слушает \texttt{0.0.0.0} без прокси.
+\item
+  Версия образа и чекпоинта зафиксированы, температура проверена через \texttt{/v1/models}.
+\item
+  Health check на \texttt{/v1/models} с таймаутом меньше основного запроса.
+\item
+  Логи содержат request id, \texttt{latency\_ms} и длину state, но не сырой текст с персональными данными.
+\item
+  Прогрев покрывает ваши реальные длины state.
+\item
+  Golden set и процедура отката существуют и проверены.
+\item
+  Стоимость посчитана по утилизации, а не по прайсу за час.
+\end{enumerate}
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  Один процесс на GPU; масштабирование --- репликами, не воркерами.
+\item
+  \texttt{kev.serve} слушает localhost; в контейнере нужен свой входной файл с \texttt{0.0.0.0}.
+\item
+  GPU выбирают по модели и нагрузке: L4 для 0.8B, L40S/H100 для 4B, H100 и выше для 9B, B200/H200/H100 для 27B.
+\item
+  Modal даёт deploy одной командой, но холодный старт может занять минуты; \texttt{KEV\_MIN\_CONTAINERS=1} убирает его из критического пути.
+\item
+  На ZeroGPU \texttt{import\ spaces} идёт до \texttt{torch}, а модель грузится на CPU в fp32 и только потом переносится на GPU.
+\item
+  \texttt{/v1/models} --- health check и телеметрия, а не только список имён.
+\item
+  Стоимость на запрос считается по rps и утилизации; разница между картами меньше, чем разница между 20\% и 60\% загрузки.
+\item
+  Релиз --- это golden set, shadow, canary и проверенный откат.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Соберите образ из 22.3 и запустите его локально с \texttt{-\/-gpus\ all}. Почему \texttt{kev.serve} без входного файла не отвечает снаружи контейнера?
+\item
+  Разверните Kev-4B на Modal с \texttt{KEV\_MIN\_CONTAINERS=0} и измерьте холодный старт. Сколько времени занимает скачивание, компиляция и прогрев по отдельности?
+\item
+  Сравните \texttt{latency\_ms} и \texttt{server-timing} на своём трафике. Какая доля времени уходит в очередь?
+\item
+  Прогоните \texttt{/v1/models} до и после серии повторяющихся state. Как меняются \texttt{hits} и \texttt{misses}?
+\item
+  Посчитайте стоимость миллиона запросов для вашей модели и средней утилизации. Что дешевле --- L40S с утилизацией 60\% или H100 с 25\%?
+\item
+  Сделайте canary на 10\% трафика с помощью прокси. Какие метрики вы будете сравнивать и с каким допуском?
+\item
+  Проверьте откат: поднимите предыдущий чекпоинт рядом с новым и сравните ответы на 50 state.
+\item
+  Запустите Space локально и проверьте порядок импортов. Что произойдёт, если \texttt{import\ torch} окажется раньше \texttt{import\ spaces}?
+\end{enumerate}

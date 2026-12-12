@@ -1,0 +1,336 @@
+Encoder смотрит на текст двунаправленно: каждый токен может видеть весь вход. Для обычной классификации это удобно --- \texttt{{[}CLS{]}} или pooled embedding сразу становится представлением всего предложения. Для decision-модели это даёт два практических пути. Можно считать каждую пару \texttt{state+question} и \texttt{option} отдельно (cross-encoder). Можно положить все варианты в одну последовательность, но тогда нужно вручную запретить вариантам смотреть друг на друга.
+
+В этой главе мы соберём оба пути на двух популярных encoder-семействах. \textbf{all-MiniLM} (обычно \texttt{sentence-transformers/all-MiniLM-L6-v2}) --- лёгкий bi-encoder/sentence-embedding backbone: быстрый, маленький, хороший для retrieval-подобного скоринга. \textbf{DistilBERT} (\texttt{distilbert-base-uncased}) --- классический encoder Transformer: удобен как cross-encoder или как backbone для packed decision input.
+
+\section{Что именно дают encoder-модели}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Типичная роль
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Плюс
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Минус для decision
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{sentence-transformers/all-MiniLM-L6-v2} & sentence embeddings & очень быстрая, маленькая, хорошо работает на CPU & не trained для попарного сравнения вариантов из коробки \\
+\texttt{cross-encoder/*} & pair scoring & естественный формат \texttt{state+option} & K проходов на K вариантов \\
+\texttt{distilbert-base-uncased} & encoder backbone & простой, стабильный, есть в \texttt{transformers} & нужен дизайн mask/pooling для packed вариантов \\
+\end{longtable}
+
+Ключевое отличие от главы 36: decoder сам по себе каузальный. Encoder по умолчанию не каузальный; изоляцию вариантов вы проектируете сами.
+
+\section{Два способа считать варианты}
+
+\subsection*{Путь A: cross-encoder pairs}
+
+Самый простой и безопасный способ.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+(state, question, option\PYGZus{}1) \PYGZhy{}\PYGZgt{} score\PYGZus{}1
+(state, question, option\PYGZus{}2) \PYGZhy{}\PYGZgt{} score\PYGZus{}2
+(state, question, option\PYGZus{}3) \PYGZhy{}\PYGZgt{} score\PYGZus{}3
+softmax([score\PYGZus{}1, score\PYGZus{}2, score\PYGZus{}3])
+\end{Verbatim}
+\end{kevcodebox}
+
+Изоляция вариантов бесплатная: они вообще в разных forward pass. Цена --- \texttt{K} проходов.
+
+\subsection*{Путь B: packed encoder}
+
+Все варианты в одном входе:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[CLS] state question [SEP] option\PYGZus{}1 [SEP] option\PYGZus{}2 [SEP] option\PYGZus{}3 [SEP]
+\end{Verbatim}
+\end{kevcodebox}
+
+Один проход дешёвле, но обычный BERT-style attention даст вариантам видеть друг друга. Для decision-скоринга это иногда полезно, а иногда ломает инвариант «вариант оценивается по state, а не по соседнему варианту». Если инвариант важен, добавьте block mask.
+
+\section{all-MiniLM как быстрый scorer}
+
+\texttt{all-MiniLM-L6-v2} обычно используют так: получить embedding текста и сравнить косинусом. Для decision-задачи это даёт полезный baseline даже без обучения.
+
+\subsection*{Bi-encoder baseline}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{sentence\PYGZus{}transformers}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{SentenceTransformer}\PYG{p}{,} \PYG{n}{util}
+
+\PYG{n}{model} \PYG{o}{=} \PYG{n}{SentenceTransformer}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{sentence\PYGZhy{}transformers/all\PYGZhy{}MiniLM\PYGZhy{}L6\PYGZhy{}v2}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+\PYG{n}{state} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Customer was charged twice for the same order.}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{question} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Which team should handle this ticket?}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{options} \PYG{o}{=} \PYG{p}{\PYGZob{}}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Payments, invoices, refunds}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{shipping}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Delivery, tracking, lost parcels}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Login, password, account access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+\PYG{p}{\PYGZcb{}}
+
+\PYG{n}{query} \PYG{o}{=} \PYG{n}{model}\PYG{o}{.}\PYG{n}{encode}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{question}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{state}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{convert\PYGZus{}to\PYGZus{}tensor}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,} \PYG{n}{normalize\PYGZus{}embeddings}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{)}
+\PYG{n}{opt\PYGZus{}texts} \PYG{o}{=} \PYG{p}{[}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{k}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{v}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{n}{v} \PYG{o+ow}{in} \PYG{n}{options}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{]}
+\PYG{n}{opt\PYGZus{}emb} \PYG{o}{=} \PYG{n}{model}\PYG{o}{.}\PYG{n}{encode}\PYG{p}{(}\PYG{n}{opt\PYGZus{}texts}\PYG{p}{,} \PYG{n}{convert\PYGZus{}to\PYGZus{}tensor}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,} \PYG{n}{normalize\PYGZus{}embeddings}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{)}
+
+\PYG{n}{scores} \PYG{o}{=} \PYG{n}{util}\PYG{o}{.}\PYG{n}{cos\PYGZus{}sim}\PYG{p}{(}\PYG{n}{query}\PYG{p}{,} \PYG{n}{opt\PYGZus{}emb}\PYG{p}{)}\PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]}  \PYG{c+c1}{\PYGZsh{} [K]}
+\PYG{n}{probs} \PYG{o}{=} \PYG{n}{scores}\PYG{o}{.}\PYG{n}{softmax}\PYG{p}{(}\PYG{n}{dim}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)}
+\PYG{k}{for} \PYG{p}{(}\PYG{n}{key}\PYG{p}{,} \PYG{n}{\PYGZus{}}\PYG{p}{)}\PYG{p}{,} \PYG{n}{p} \PYG{o+ow}{in} \PYG{n+nb}{zip}\PYG{p}{(}\PYG{n}{options}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,} \PYG{n}{probs}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{key}\PYG{p}{,} \PYG{n+nb}{float}\PYG{p}{(}\PYG{n}{p}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это не pointer head и не настоящая decision-model в смысле Kev: модель не обучалась читать ваш контракт вопросов. Но это хороший нулевой baseline. Если он уже решает задачу с приемлемым качеством, сложная дообученная модель может быть не нужна.
+
+\subsection*{Когда bi-encoder слаб}
+
+Cosine baseline плохо понимает:
+
+\begin{itemize}
+\tightlist
+\item
+  отрицания и исключения («not eligible», «except weekends»);
+\item
+  инструкции вопроса, отличные от простого сходства;
+\item
+  задачи, где правильный вариант не «похож» на state, а выводится из правил;
+\item
+  \texttt{noul}/\texttt{score} с тонкой семантикой.
+\end{itemize}
+
+В этих случаях переходите к cross-encoder или обучаемой голове.
+
+\section{DistilBERT как cross-encoder}
+
+Cross-encoder получает пару текстов и возвращает score. Это естественно ложится на \texttt{choice}.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{torch}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{nn}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{transformers}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{AutoModel}\PYG{p}{,} \PYG{n}{AutoTokenizer}
+
+\PYG{n}{model\PYGZus{}id} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{distilbert\PYGZhy{}base\PYGZhy{}uncased}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{tok} \PYG{o}{=} \PYG{n}{AutoTokenizer}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{n}{model\PYGZus{}id}\PYG{p}{)}
+\PYG{n}{enc} \PYG{o}{=} \PYG{n}{AutoModel}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{n}{model\PYGZus{}id}\PYG{p}{)}
+
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{PairScorer}\PYG{p}{(}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{Module}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{encoder}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n+nb}{super}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{encoder} \PYG{o}{=} \PYG{n}{encoder}
+        \PYG{n}{h} \PYG{o}{=} \PYG{n}{encoder}\PYG{o}{.}\PYG{n}{config}\PYG{o}{.}\PYG{n}{hidden\PYGZus{}size}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{score} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{h}\PYG{p}{,} \PYG{l+m+mi}{1}\PYG{p}{)}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{input\PYGZus{}ids}\PYG{p}{,} \PYG{n}{attention\PYGZus{}mask}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{out} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{encoder}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{o}{=}\PYG{n}{input\PYGZus{}ids}\PYG{p}{,} \PYG{n}{attention\PYGZus{}mask}\PYG{o}{=}\PYG{n}{attention\PYGZus{}mask}\PYG{p}{)}
+        \PYG{n+nb+bp}{cls} \PYG{o}{=} \PYG{n}{out}\PYG{o}{.}\PYG{n}{last\PYGZus{}hidden\PYGZus{}state}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{l+m+mi}{0}\PYG{p}{]}      \PYG{c+c1}{\PYGZsh{} [N, H]}
+        \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{score}\PYG{p}{(}\PYG{n+nb+bp}{cls}\PYG{p}{)}\PYG{o}{.}\PYG{n}{squeeze}\PYG{p}{(}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{)}      \PYG{c+c1}{\PYGZsh{} [N]}
+
+\PYG{n}{scorer} \PYG{o}{=} \PYG{n}{PairScorer}\PYG{p}{(}\PYG{n}{enc}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\subsection*{Формирование пар}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{build\PYGZus{}pairs}\PYG{p}{(}\PYG{n}{state}\PYG{p}{,} \PYG{n}{question}\PYG{p}{,} \PYG{n}{options}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{left} \PYG{o}{=} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Question: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{question}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{State: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{state}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{n}{rights} \PYG{o}{=} \PYG{p}{[}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Option }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{k}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{v}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{n}{v} \PYG{o+ow}{in} \PYG{n}{options}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{]}
+    \PYG{n}{batch} \PYG{o}{=} \PYG{n}{tok}\PYG{p}{(}\PYG{p}{[}\PYG{n}{left}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{rights}\PYG{p}{)}\PYG{p}{,} \PYG{n}{rights}\PYG{p}{,} \PYG{n}{padding}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,} \PYG{n}{truncation}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,}
+                \PYG{n}{max\PYGZus{}length}\PYG{o}{=}\PYG{l+m+mi}{256}\PYG{p}{,} \PYG{n}{return\PYGZus{}tensors}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pt}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{batch}\PYG{p}{,} \PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{options}\PYG{o}{.}\PYG{n}{keys}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+
+\PYG{n}{state} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I was charged twice for my order.}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{question} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Which team should handle this ticket?}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{options} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Payments and refunds}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{shipping}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Delivery}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Login}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+
+\PYG{n}{batch}\PYG{p}{,} \PYG{n}{keys} \PYG{o}{=} \PYG{n}{build\PYGZus{}pairs}\PYG{p}{(}\PYG{n}{state}\PYG{p}{,} \PYG{n}{question}\PYG{p}{,} \PYG{n}{options}\PYG{p}{)}
+\PYG{n}{logits} \PYG{o}{=} \PYG{n}{scorer}\PYG{p}{(}\PYG{n}{batch}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{batch}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{attention\PYGZus{}mask}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}   \PYG{c+c1}{\PYGZsh{} [K]}
+\PYG{n}{probs} \PYG{o}{=} \PYG{n}{logits}\PYG{o}{.}\PYG{n}{softmax}\PYG{p}{(}\PYG{n}{dim}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n+nb}{dict}\PYG{p}{(}\PYG{n+nb}{zip}\PYG{p}{(}\PYG{n}{keys}\PYG{p}{,} \PYG{n}{probs}\PYG{o}{.}\PYG{n}{detach}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n}{tolist}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь \texttt{N=K} пар для одного примера. Для батча из \texttt{B} примеров удобно собирать \texttt{B*K} пар и потом делать \texttt{view(B,\ K)}.
+
+\subsection*{Обучение}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} logits: [B, K], labels: [B]}
+\PYG{n}{loss} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{functional}\PYG{o}{.}\PYG{n}{cross\PYGZus{}entropy}\PYG{p}{(}\PYG{n}{logits}\PYG{p}{,} \PYG{n}{labels}\PYG{p}{)}
+\PYG{n}{loss}\PYG{o}{.}\PYG{n}{backward}\PYG{p}{(}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это самый понятный encoder-путь. Его легко отлаживать: можно распечатать пару, посмотреть токенизацию, проверить, что label указывает на нужную option.
+
+\begin{kevcallout}{Практика}{practice}
+На первом encoder-проекте начинайте с cross-encoder pair scoring. Packed-режим добавляйте только когда измерите, что \texttt{K} проходов действительно дорогие.
+\end{kevcallout}
+
+\section{DistilBERT как packed decision model}
+
+Packed режим ближе к Kev: один проход, несколько option states.
+
+\subsection*{Сборка входа}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{build\PYGZus{}packed}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{state}\PYG{p}{,} \PYG{n}{question}\PYG{p}{,} \PYG{n}{options}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{ids} \PYG{o}{=} \PYG{n}{tok}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{[CLS] }\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{+} \PYG{n}{state} \PYG{o}{+} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ [SEP] }\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{+} \PYG{n}{question}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+    \PYG{n}{seg} \PYG{o}{=} \PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}
+    \PYG{n}{option\PYGZus{}spans} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{k}{for} \PYG{n}{i}\PYG{p}{,} \PYG{p}{(}\PYG{n}{k}\PYG{p}{,} \PYG{n}{v}\PYG{p}{)} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{options}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,} \PYG{n}{start}\PYG{o}{=}\PYG{l+m+mi}{1}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{chunk} \PYG{o}{=} \PYG{n}{tok}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{k}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{v}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{ [SEP]}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+        \PYG{n}{start} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}
+        \PYG{n}{ids}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{n}{chunk}\PYG{p}{)}
+        \PYG{n}{end} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1}
+        \PYG{n}{seg}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{chunk}\PYG{p}{)}\PYG{p}{)}
+        \PYG{n}{option\PYGZus{}spans}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{(}\PYG{n}{start}\PYG{p}{,} \PYG{n}{end}\PYG{p}{)}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg}\PYG{p}{,} \PYG{n}{option\PYGZus{}spans}
+\end{Verbatim}
+\end{kevcodebox}
+
+Для DistilBERT можно использовать \texttt{{[}CLS{]}} как decision token или добавить отдельный \texttt{\textless{}decide\textgreater{}} token. Если добавляете токен --- не забудьте \texttt{resize\_token\_embeddings}.
+
+\subsection*{Block mask}
+
+Нужна маска \texttt{{[}B,\ 1,\ L,\ L{]}}/\texttt{{[}B,\ L,\ L{]}}, где option-блок видит prefix и себя, но не другие option-блоки.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{option\PYGZus{}block\PYGZus{}mask}\PYG{p}{(}\PYG{n}{seg\PYGZus{}ids}\PYG{p}{:} \PYG{n+nb}{list}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor}\PYG{p}{:}
+    \PYG{n}{seg} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{n}{seg\PYGZus{}ids}\PYG{p}{)}
+    \PYG{n}{same} \PYG{o}{=} \PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{n}{seg}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}
+    \PYG{n}{prefix} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{)} \PYG{o}{|} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{)}
+    \PYG{n}{allow} \PYG{o}{=} \PYG{n}{same} \PYG{o}{|} \PYG{n}{prefix}
+    \PYG{k}{return} \PYG{n}{allow}
+\end{Verbatim}
+\end{kevcodebox}
+
+Эту булеву маску нужно привести к формату attention mask вашей модели. В HF BERT-подобных моделях обычно ожидается additive mask или 0/1 mask в зависимости от реализации; safest path --- проверить форму и тип в документации конкретной модели.
+
+\subsection*{Pooling option state}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{pool\PYGZus{}options}\PYG{p}{(}\PYG{n}{hidden}\PYG{p}{,} \PYG{n}{option\PYGZus{}spans}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} hidden: [L, H]}
+    \PYG{n}{pooled} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{k}{for} \PYG{n}{start}\PYG{p}{,} \PYG{n}{end} \PYG{o+ow}{in} \PYG{n}{option\PYGZus{}spans}\PYG{p}{:}
+        \PYG{n}{pooled}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n}{hidden}\PYG{p}{[}\PYG{n}{start}\PYG{p}{:}\PYG{n}{end} \PYG{o}{+} \PYG{l+m+mi}{1}\PYG{p}{]}\PYG{o}{.}\PYG{n}{mean}\PYG{p}{(}\PYG{n}{dim}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{stack}\PYG{p}{(}\PYG{n}{pooled}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} [K, H]}
+\end{Verbatim}
+\end{kevcodebox}
+
+После этого можно использовать тот же \texttt{PointerHead}: decision state = \texttt{{[}CLS{]}} или pooled prefix, option states = pooled spans.
+
+\section{all-MiniLM vs DistilBERT}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Критерий
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+all-MiniLM-L6-v2
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+DistilBERT-base
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Размер & \textasciitilde22M параметров & \textasciitilde66M параметров \\
+Обычный режим & embeddings / bi-encoder & token-level encoder / cross-encoder \\
+Скорость & очень высокая & высокая \\
+Качество на similarity & хорошее & зависит от обучения \\
+Качество на rule-based decision & ограничено без дообучения & лучше как обучаемый scorer \\
+Удобство для packed mask & ниже & выше \\
+Контекст & обычно 256 токенов & 512 токенов \\
+\end{longtable}
+
+Практический вывод простой. Для retrieval-like задач («какой вариант ближе к запросу») all-MiniLM часто хватает. Для настоящего decision-контракта с инструкцией, исключениями и калибровкой DistilBERT cross-encoder обычно понятнее и надёжнее.
+
+\section{Обучение на CPU/GPU}
+
+Мини-эксперимент можно сделать локально. На CPU DistilBERT-base обучается медленно, но для маленького датасета (1--5 тысяч пар) терпимо. На T4 всё заметно бодрее.
+
+Контрольный прогон перед обучением:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+python\PYG{+w}{ }\PYGZhy{}\PYG{+w}{ }\PYG{l+s}{\PYGZlt{}\PYGZlt{}\PYGZsq{}PY\PYGZsq{}}
+\PYG{l+s}{from transformers import AutoTokenizer, AutoModel}
+\PYG{l+s}{import torch}
+\PYG{l+s}{tok = AutoTokenizer.from\PYGZus{}pretrained(\PYGZsq{}distilbert\PYGZhy{}base\PYGZhy{}uncased\PYGZsq{})}
+\PYG{l+s}{model = AutoModel.from\PYGZus{}pretrained(\PYGZsq{}distilbert\PYGZhy{}base\PYGZhy{}uncased\PYGZsq{})}
+\PYG{l+s}{batch = tok(\PYGZsq{}refund requested\PYGZsq{}, \PYGZsq{}billing: payments and refunds\PYGZsq{}, return\PYGZus{}tensors=\PYGZsq{}pt\PYGZsq{})}
+\PYG{l+s}{with torch.no\PYGZus{}grad():}
+\PYG{l+s}{    out = model(**batch).last\PYGZus{}hidden\PYGZus{}state}
+\PYG{l+s}{print(out.shape)}
+\PYG{l+s}{PY}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если нужен all-MiniLM:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+python\PYG{+w}{ }\PYGZhy{}\PYG{+w}{ }\PYG{l+s}{\PYGZlt{}\PYGZlt{}\PYGZsq{}PY\PYGZsq{}}
+\PYG{l+s}{from sentence\PYGZus{}transformers import SentenceTransformer}
+\PYG{l+s}{m = SentenceTransformer(\PYGZsq{}sentence\PYGZhy{}transformers/all\PYGZhy{}MiniLM\PYGZhy{}L6\PYGZhy{}v2\PYGZsq{})}
+\PYG{l+s}{emb = m.encode([\PYGZsq{}refund requested\PYGZsq{}, \PYGZsq{}billing issue\PYGZsq{}], normalize\PYGZus{}embeddings=True)}
+\PYG{l+s}{print(emb.shape)}
+\PYG{l+s}{PY}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Частые ошибки}
+
+\textbf{Ошибка 1: забыли про cross-option leakage.} Packed encoder без mask видит все варианты сразу. Это может быть нормально для ranking, но не для изолированного decision.
+
+\textbf{Ошибка 2: путают bi-encoder и cross-encoder.} Bi-encoder кодирует тексты отдельно; cross-encoder смотрит на пару вместе. Для тонких правил cross-encoder обычно сильнее.
+
+\textbf{Ошибка 3: используют cosine score как калиброванную вероятность.} Softmax от cosine --- не то же самое, что откалиброванная вероятность правильного решения. Калибруйте.
+
+\textbf{Ошибка 4: слишком длинный state для 256/512 токенов.} Encoder-окна короткие. Режьте state или выносите факты в начало.
+
+\textbf{Ошибка 5: сравнивают с Kev не на том же контракте.} DistilBERT pair scorer может быть отличным классификатором, но пока он не принимает System One JSON и не отдаёт \texttt{noul/choice/score}, это ещё не совместимый сервис.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Посчитайте cosine baseline на all-MiniLM для 10 своих тикетов. Где он ошибается: по смыслу или по формулировке?
+\item
+  Обучите DistilBERT cross-encoder на маленьком CSV с колонками \texttt{state}, \texttt{question}, \texttt{option\_text}, \texttt{label}.
+\item
+  Сравните cross-encoder и bi-encoder: accuracy, latency на один пример с 5 вариантами, latency с 50 вариантами.
+\item
+  Реализуйте packed DistilBERT и проверьте, меняется ли ответ при перестановке вариантов без mask и с mask.
+\item
+  Для \texttt{noul}-задачи сравните два варианта: один бинарный head и два варианта \texttt{true/false} как choice. Что удобнее калибровать?
+\item
+  Замерьте длину токенов у своих state. Какая доля обрезается при \texttt{max\_length=256}?
+\item
+  Оберните свой scorer в HTTP endpoint с форматом, близким к \texttt{/v1/systemone}. Какие поля вам пришлось добавить?
+\end{enumerate}

@@ -1,0 +1,513 @@
+Когда данные собраны, начинается самая обманчивая часть: обучение. Loss падает, метрики растут, всё выглядит хорошо --- а через неделю выясняется, что модель выучила артефакт, переобучилась на десять примеров или просто подняла температуру. Эта глава --- про то, что именно оптимизируется, как это читать и какие сигналы означают проблему.
+
+Kev обучает не генерации, а распределение по вариантам. Поэтому базовый лосс --- cross-entropy, а всё остальное --- добавки, которые чинят конкретные дефекты: чувствительность к порядку, неоткалиброванность, плохую шкалу Score.
+
+\section{Из чего состоит лосс}
+
+Функция потерь в \texttt{kev.train.batch\_loss} складывается из трёх частей:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+loss = CE(ответы) + anchor\PYGZus{}w * KL(ответы ‖ замороженная база)
+                 + perm\PYGZus{}kl  * KL(ответы при порядке A ‖ ответы при порядке B)
+\end{Verbatim}
+\end{kevcodebox}
+
+CE считается по каждому вопросу и усредняется по вопросам записи, затем взвешивается долей записи (\texttt{share}). Anchor и permutation добавляются только к тем записям, для которых они построены.
+
+\begin{longtable}[]{@{}llll@{}}
+\toprule\noalign{}
+Терм & Флаг & Что чинит & По умолчанию \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+CE & всегда & основное обучение & 1.0 \\
+Anchor KL & \texttt{-\/-anchor\_w} & забывание базы & 0 \\
+Permutation KL & \texttt{-\/-perm\_kl} & чувствительность к порядку & 0 \\
+RPS для Score & \texttt{-\/-ord\_w} & расстояние по шкале & 0 \\
+Label smoothing & \texttt{-\/-label\_smoothing} & переуверенность & 0 \\
+Brier & \texttt{-\/-brier\_w} & калибровка вероятностей & 0 \\
+Focal & \texttt{-\/-focal\_gamma} & трудные примеры & 0 \\
+\end{longtable}
+
+Все добавки по умолчанию выключены. Это важное свойство: релизный рецепт не тащит за собой экспериментальные лоссы. Если вы включаете добавку, вы должны знать, какой дефект она лечит и как вы это измерите.
+
+\section{Cross-entropy и её варианты}
+
+Для Choice и Noul базовый лосс --- обычная cross-entropy:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+CE = \PYGZhy{}log p\PYGZus{}y
+\end{Verbatim}
+\end{kevcodebox}
+
+Она штрафует за низкую вероятность правильного варианта и ничего не говорит о распределении остальных. Из этого следуют три модификации.
+
+\textbf{Label smoothing} заменяет жёсткую метку на смесь с равномерным распределением:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+target = (1 \PYGZhy{} eps) * one\PYGZus{}hot(y) + eps / K
+\end{Verbatim}
+\end{kevcodebox}
+
+Это снижает переуверенность и иногда улучшает калибровку. Цена --- модель перестаёт быть уверенной там, где могла бы. Kev поддерживает \texttt{-\/-label\_smoothing}, но в релизном рецепте значение 0.
+
+\textbf{Brier} добавляет сумму квадратов ошибок по вероятностям:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+Brier = sum\PYGZus{}i (p\PYGZus{}i \PYGZhy{} y\PYGZus{}i)\PYGZca{}2
+\end{Verbatim}
+\end{kevcodebox}
+
+Он штрафует всю вектору вероятностей, а не только правильный класс, и лучше согласуется с калибровкой. \texttt{-\/-brier\_w} задаёт вес добавки к CE.
+
+\textbf{Focal} умножает CE на \texttt{(1\ -\ p\_y)\^{}gamma}:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+focal = \PYGZhy{}(1 \PYGZhy{} p\PYGZus{}y)\PYGZca{}gamma * log p\PYGZus{}y
+\end{Verbatim}
+\end{kevcodebox}
+
+При \texttt{gamma\ \textgreater{}\ 0} лёгкие примеры дают меньший вклад, и модель больше учится на трудных. Помогает при дисбалансе, но может усилить шум в метках. \texttt{-\/-focal\_gamma\ 0} --- обычная CE.
+
+\begin{kevcallout}{Под капотом}{accent}
+В раунде 3 Kev проверял label smoothing, Brier и focal как отдельные добавки. Ни одна не вошла в релизный рецепт: все три флага остаются по умолчанию нулевыми. Это не значит, что они бесполезны вообще; это значит, что на тех сьютах и с той моделью выигрыш не подтвердился. Отрицательный результат --- тоже результат, и его не надо переоткрывать без новой гипотезы.
+\end{kevcallout}
+
+\section{Score и RPS}
+
+Score --- упорядоченная шкала. Обычная CE знает только «правильный уровень или нет» и не различает ошибку на соседний уровень и на два уровня в сторону.
+
+RPS (ranked probability score) сравнивает накопленные распределения:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+RPS = 1/(L\PYGZhy{}1) * sum\PYGZus{}\PYGZob{}k=1\PYGZcb{}\PYGZca{}\PYGZob{}L\PYGZhy{}1\PYGZcb{} (CDF\PYGZus{}pred(k) \PYGZhy{} CDF\PYGZus{}true(k))\PYGZca{}2
+\end{Verbatim}
+\end{kevcodebox}
+
+где \texttt{L} --- число уровней, \texttt{CDF} --- накопленная вероятность. Ошибка «today вместо this week» даёт меньший RPS, чем «today вместо can wait».
+
+Флаг \texttt{-\/-ord\_w} добавляет RPS к CE для Score-вопросов. Он полезен, когда шкала действительно упорядочена и расстояние между уровнями имеет смысл. Если уровни --- просто метки («red», «green», «blue»), RPS не нужен.
+
+\section{Permutation KL}
+
+Идея: ответ не должен зависеть от порядка вариантов. Для части записей (\texttt{-\/-perm\_frac}, по умолчанию 0.3) делается второй forward с перемешанными вариантами, и распределения сравниваются симметричной KL:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+KL = 0.5 * (KL(p ‖ q) + KL(q ‖ p))
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{-\/-perm\_kl} задаёт вес этого терма. Он не заменяет перестановку в данных, а дополняет её: данные учат инвариантности, KL штрафует за её нарушение на тех же записях.
+
+Цена --- второй forward на долю записей. При \texttt{perm\_frac=0.3} это примерно 30\% дополнительного времени. Выигрыш --- меньше flips при смене порядка. Проверять надо на отдельном наборе, а не на train.
+
+\section{Anchor KL}
+
+Anchor --- это ответы замороженной базы на те же записи. KL к ним мягко удерживает модель от ухода:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+KL(p\PYGZus{}new ‖ p\PYGZus{}base)
+\end{Verbatim}
+\end{kevcodebox}
+
+Флаг \texttt{-\/-anchor\_w} задаёт вес, \texttt{-\/-anchor} включает построение якорей через \texttt{kev.anchors}. Это дешевле, чем replay, потому что не требует держать публичные данные, но и защищает слабее: якорь фиксирует ответы базы, а не её поведение на новых текстах.
+
+Anchor полезен при delta-обучении, когда вы боитесь забывания. Он бесполезен, если база ошибается на вашем домене: вы будете тянуть модель к неверным ответам.
+
+\section{Как складывать термы}
+
+Веса --- не магия. Начинайте с одного терма и добавляйте второй только после того, как измерили дефект.
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Дефект & Терм & Как проверить \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Ответы зависят от порядка & permutation KL & \texttt{permutation.flip\_rate} \\
+Модель забыла базу & anchor KL & переносной сьют \\
+Score ошибается на два уровня & RPS & средний RPS на dev \\
+Слишком уверена & smoothing / Brier & ECE \\
+Тонет на редком классе & focal & recall редкого класса \\
+\end{longtable}
+
+Не включайте всё сразу. Если вы включили три терма и стало лучше, вы не знаете, какой из них помог. Если стало хуже --- тем более.
+
+\section{Оптимизатор}
+
+Kev использует AdamW с weight decay 0.01 на LoRA и голову. Голова обучается с нуля, поэтому у неё может быть отдельный learning rate (\texttt{-\/-head\_lr}); по умолчанию он равен основному.
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Параметр & Значение & Комментарий \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Оптимизатор & AdamW & стандарт для трансформеров \\
+\texttt{-\/-lr} & 5e-5 для 4B & отправная точка, не истина \\
+\texttt{-\/-head\_lr} & 0 = как \texttt{-\/-lr} & голова с нуля может учиться быстрее \\
+\texttt{-\/-weight\_decay} & 0.01 & только LoRA и голова \\
+Клиппинг & 1.0 & глобальная норма \\
+\end{longtable}
+
+Почему голова может учиться быстрее: она случайная, а LoRA стартует рядом с базой. Слишком большой общий lr сломает базу, слишком маленький --- голова не успеет. Отдельный \texttt{head\_lr} --- способ развести эти два режима.
+
+\section{Расписание}
+
+\texttt{kev.train} использует \texttt{OneCycleLR} с \texttt{pct\_start=0.1}: первые 10\% шагов --- разгон, затем спад. Это одновременно warmup и decay, без отдельных фаз.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+lr(t) = OneCycle(max\PYGZus{}lr=\PYGZhy{}\PYGZhy{}lr, total\PYGZus{}steps=steps, pct\PYGZus{}start=0.1)
+\end{Verbatim}
+\end{kevcodebox}
+
+Warmup важен для стабильности: на первых шагах Adam ещё не накопил моменты, и большой lr может дать выброс. Спад важен для сходимости: к концу обучения шаги уменьшаются, и модель не прыгает вокруг минимума.
+
+Число шагов считается из эпох, батча и накопления. Если вы меняете \texttt{-\/-batch} или \texttt{-\/-accum}, расписание меняется вместе с ними; сравнивать два прогона с разным числом шагов и одинаковым lr некорректно.
+
+\section{Градиенты}
+
+\texttt{MAX\_GRAD\_NORM\ =\ 1.0}: глобальная норма клиппируется до единицы. Для LoRA клиппинг делает \texttt{torch.nn.utils.clip\_grad\_norm\_}, для full-weight --- \texttt{MasterAdamW} сам.
+
+Норма до клиппинга пишется в \texttt{training\_metrics.json} по эпохам:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}epoch\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}steps\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{294}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}mean\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.83}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}max\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{4.21}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}clipped\PYGZus{}steps\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{37}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Что с этим делать:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{mean} стабильна, \texttt{max} в разумных пределах --- нормально.
+\item
+  \texttt{max} растёт от эпохи к эпохе --- возможен выброс в данных или слишком большой lr.
+\item
+  \texttt{clipped\_steps} почти все шаги --- lr велик или данные шумные.
+\item
+  Норма падает к нулю, а loss стоит --- модель не учится.
+\end{itemize}
+
+Если loss становится нечисловым, \texttt{batch\_loss} бросает \texttt{ValueError}, а не продолжает с NaN. Это лучше, чем молча испортить чекпоинт.
+
+Клиппинг по глобальной норме, а не по каждому тензору, важен: он сохраняет направление суммарного градиента и ограничивает только длину шага. Покомпонентный клиппинг меняет направление и может замедлить обучение. Норма считается по всем обучаемым параметрам сразу, включая голову.
+
+\section{Батч, накопление, точность}
+
+Эти параметры разобраны в главе 25, но повторим связку с лоссом. \texttt{-\/-batch} --- записей на forward, \texttt{-\/-accum} --- микро-шагов на обновление. Эффективный батч \texttt{batch\ ×\ accum} влияет на шум градиента и на то, как ведёт себя learning rate.
+
+\texttt{-\/-dtype\ bf16} включает autocast: forward и backward в bf16, мастер-веса в fp32. Лосс считается в fp32, иначе суммы вероятностей теряют точность. \texttt{-\/-weights\_dtype\ bf16} хранит веса в bf16; для full-weight это требует \texttt{MasterAdamW}.
+
+\section{Мониторинг}
+
+\texttt{training\_metrics.json} --- не декоративный файл. В нём:
+
+\begin{longtable}[]{@{}ll@{}}
+\toprule\noalign{}
+Поле & Что показывает \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{loss} по эпохам & сходимость \\
+\texttt{grad\_norm} & стабильность \\
+\texttt{tokens\_seen} & сколько реально прошло \\
+\texttt{step\_seconds} & скорость \\
+\texttt{peak\_mem} & память \\
+\texttt{epoch}, \texttt{step} & точка возобновления \\
+\end{longtable}
+
+Смотрите на loss и grad вместе. Loss без grad не отличает «учится» от «застряла». Grad без loss не отличает «стабильно» от «не обновляется».
+
+\begin{kevcallout}{Практика}{practice}
+Сохраняйте \texttt{training\_metrics.json} для каждого прогона и называйте файлы конфигом, а не датой. Через месяц вы не вспомните, чем \texttt{run-3} отличался от \texttt{run-4}.
+\end{kevcallout}
+
+\section{Переобучение и ранняя остановка}
+
+Признак переобучения --- dev-loss растёт, train-loss падает. На маленьком корпусе это происходит быстро: несколько эпох, и модель запоминает примеры.
+
+Что помогает:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Меньше эпох.
+\item
+  Больше данных или аугментации.
+\item
+  Меньше параметров: \texttt{-\/-lora\_targets\ dense} или меньший ранг.
+\item
+  Weight decay и dropout (в базе он уже есть).
+\item
+  Ранняя остановка по dev-loss.
+\end{enumerate}
+
+Не помогают: увеличение температуры (это постобработка), повышение lr (обычно ускоряет переобучение), добавление лоссов без гипотезы.
+
+\section{Отрицательные результаты}
+
+В исследовании Kev было несколько идей, которые не прошли. Их стоит знать, чтобы не повторять.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Идея
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что проверяли
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Итог
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Label smoothing & калибровка и accuracy & не вошла в рецепт \\
+Brier & калибровка & не вошла в рецепт \\
+Focal & трудные примеры & не вошла в рецепт \\
+Отдельные эмбеддинги делимитеров & границы вариантов & флаг есть, по умолчанию 0 \\
+\end{longtable}
+
+Это не приговор методам. Это значит, что на конкретных сьютах, модели и бюджете выигрыш не подтвердился. Если вы хотите повторить, сформулируйте, что изменилось: данные, база, метрика. «Попробуем ещё раз, вдруг сработает» --- не гипотеза.
+
+\section{Псевдокод шага}
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+for each epoch:
+    for each micro\PYGZhy{}batch:
+        encodings = encode(batch)
+        logits = forward(encodings)
+        loss = CE(logits, labels)
+        if anchor:   loss += anchor\PYGZus{}w * KL(logits, base\PYGZus{}logits)
+        if permuted: loss += perm\PYGZus{}kl * KL(logits, logits\PYGZus{}permuted)
+        loss.backward()
+        if step \PYGZpc{} accum == 0:
+            clip\PYGZus{}grad\PYGZus{}norm(1.0)
+            optimizer.step(); scheduler.step(); optimizer.zero\PYGZus{}grad()
+    log(loss, grad\PYGZus{}norm, tokens, time, memory)
+\end{Verbatim}
+\end{kevcodebox}
+
+Всё, что отличается от учебного цикла из главы 24, --- это добавки, клиппинг, расписание и логирование. Механика та же.
+
+\section{Почему CE, а не accuracy}
+
+Accuracy нельзя оптимизировать градиентом: она кусочно-постоянна и ничего не говорит о том, насколько модель была близка. Cross-entropy --- собственная (proper) функция потерь для категориального распределения: её минимум достигается тогда, когда предсказанные вероятности совпадают с истинными.
+
+Практическое следствие: модель, обученная на CE, может быть плохо откалибрована, но её вероятности в среднем осмысленны. Модель, обученная на accuracy или на жёстком argmax, теряет информацию о неопределённости.
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Лосс & Что оптимизирует & Калибровка \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+CE & логарифмическую вероятность & хорошая база \\
+Accuracy & число верных ответов & нет градиента \\
+Brier & квадрат ошибки вероятностей & лучше \\
+Focal & трудные примеры & может ухудшить \\
+\end{longtable}
+
+Kev использует CE как основу, потому что ему нужны вероятности, а не только метки. Селекция, пороги и abstenция работают на вероятностях; без них остаётся argmax.
+
+Иногда accuracy важнее калибровки: если решение всё равно бинарное и порог фиксирован, разница в вероятностях не видна. Но даже тогда CE обучает лучше, потому что даёт модели сигнал «насколько ты ошиблась».
+
+\section{Взвешивание вопросов и записей}
+
+В записи может быть несколько вопросов. \texttt{batch\_loss} считает CE по каждому вопросу, усредняет по вопросам и умножает на \texttt{share} записи.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Схема
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делает
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Среднее по вопросам & каждый вопрос равноправен & вопросы одинаково важны \\
+Сумма & запись с 5 вопросами весит больше & вопросы независимы \\
+Взвешенное среднее & важные вопросы весят больше & разная цена ошибки \\
+\end{longtable}
+
+По умолчанию Kev усредняет по вопросам, чтобы запись с десятью вопросами не доминировала над записью с одним. Это разумно, но не всегда верно: если один вопрос --- «команда», а другой --- «вежливо ли», их вклад не должен быть равным.
+
+\texttt{share} появляется при семплировании: запись, попавшая в батч несколько раз (например, из-за повторов синтетики), получает меньший вес, чтобы не перевесить остальные.
+
+Если вы меняете схему взвешивания, меняется эффективный learning rate: сумма градиентов на шаг другая. Сравнивайте прогоны с одинаковой схемой.
+
+\section{Чекпоинты и возобновление}
+
+Обучение на несколько часов без сохранений --- риск. \texttt{-\/-save\_every\_minutes} и \texttt{-\/-save\_every\_steps} пишут точку в \texttt{\textless{}out\textgreater{}/resume}; \texttt{-\/-resume\ 1} продолжает с неё.
+
+Что важно:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Те же аргументы.} Возобновление с другим lr, батчем или сьютом даст другую траекторию.
+\item
+  \textbf{Тот же мир-сайз.} При FSDP число процессов входит в шардирование; смена числа GPU ломает состояние.
+\item
+  \textbf{Тот же код.} Изменение модели между сохранением и загрузкой может не совпасть по именам параметров.
+\item
+  \textbf{Тот же датасет.} Порядок записей восстанавливается из состояния; другой файл даст другой поток.
+\end{enumerate}
+
+\texttt{-\/-stop\_after\ N} останавливает после N шагов и пишет точку. Это удобно для отладки: вы можете прервать длинный прогон и посмотреть метрики, не теряя прогресс.
+
+Возобновление не гарантирует бит в бит на другом железе: недетерминизм CUDA и разные ядра дают небольшие расхождения. На одном железе с теми же настройками --- гарантирует.
+
+\section{Один шаг целиком}
+
+Соберём картину одного optimizer step, чтобы термы перестали быть абстракцией.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+batch: 4 записи, в каждой 2 вопроса, у 30\PYGZpc{} записей есть перемешанная копия
+forward: logits[b][q] \PYGZhy{}\PYGZgt{} (K\PYGZus{}q,) вероятности по вариантам
+CE:      sum\PYGZus{}q CE(logits[q], y[q]) / 2  для каждой записи, затем среднее по 4
+anchor:  для записей с якорем KL(logits[q], base\PYGZus{}logits[q]) по вопросам
+perm:    для перемешанных KL(logits, logits\PYGZus{}perm) по вопросам
+loss:    CE + 0.1 * anchor + 0.1 * perm
+backward: градиенты только по LoRA и голове
+clip:    глобальная норма до 1.0
+step:    AdamW, OneCycleLR
+\end{Verbatim}
+\end{kevcodebox}
+
+Обратите внимание: CE усредняется по вопросам внутри записи, а записи --- по батчу. Если у одной записи десять вопросов, а у другой один, первая не получит в десять раз больший градиент. Это решение, а не случайность.
+
+Anchor и perm считаются только там, где построены. Если якорей нет, терм равен нулю, и дополнительный forward не делается. Поэтому \texttt{-\/-anchor\_w} без \texttt{-\/-anchor} не тратит время, но и не помогает.
+
+Клиппинг стоит после backward и до step. Норма, которая пишется в метрики, --- до клиппинга; иначе вы не увидите, что модель сорвалась.
+
+\section{Что логировать в эксперименте}
+
+Минимальный набор, без которого прогон невоспроизводим:
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Что & Где & Зачем \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Конфиг & аргументы или \texttt{settings.json} & повторить \\
+Версия кода & git sha & понять поведение \\
+Сьют и хэш & \texttt{manifest.json} & данные не подменились \\
+Сид & аргумент & воспроизвести \\
+Loss и grad & \texttt{training\_metrics.json} & сходимость \\
+Время шага & там же & бюджет \\
+Пиковая память & там же & масштаб \\
+Метрики dev & \texttt{report.json} & выбор \\
+\end{longtable}
+
+Если чего-то из этого нет, через месяц вы будете восстанавливать контекст по чату. \texttt{kev.experiment} пишет провенанс автоматически: конфиг, хэши кода и сьюта, результаты. Для ручных прогонов это надо делать самому.
+
+\begin{kevcallout}{Практика}{practice}
+Назовите прогон так, чтобы имя содержало модель, данные и ключевой флаг: \texttt{4b-v7-permkl01}. Через двадцать прогонов \texttt{run-final-2} перестанет что-либо значить.
+\end{kevcallout}
+
+\section{Как выбрать learning rate}
+
+Есть три способа, и они не исключают друг друга.
+
+\textbf{Перенос с рецепта.} Для 4B LoRA начните с 5e-5, для 0.8B --- с 1e-4. Это не истина, но разумная точка, если ваши данные похожи на релизные.
+
+\textbf{Короткий поиск.} Прогоните 5--10 значений по логарифмической сетке (1e-5, 2e-5, 5e-5, 1e-4, 2e-4) на маленьком срезе и одной эпохе. Смотрите на dev-loss, а не на train. Слишком большой lr даёт скачок и забывание, слишком маленький --- медленный спад.
+
+\textbf{LR range test.} Постепенно увеличивайте lr на одном прогоне и стройте loss от lr. Минимум подсказывает порядок величины. Метод быстрый, но шумный на маленьких данных.
+
+\begin{longtable}[]{@{}ll@{}}
+\toprule\noalign{}
+Симптом & Что значит \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Loss растёт с первых шагов & lr слишком большой \\
+Loss почти не падает & lr слишком маленький или данных мало \\
+Loss падает, потом скачет & нужен warmup или меньше lr \\
+Разные сиды дают разный результат & lr на границе стабильности \\
+\end{longtable}
+
+Не подбирайте lr на тесте. И не сравнивайте прогоны с разным числом шагов: OneCycleLR зависит от общего числа шагов, и «тот же lr» при другом расписании --- другое обучение.
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  Базовый лосс --- cross-entropy; остальные термы лечат конкретные дефекты.
+\item
+  Все добавки по умолчанию выключены; включайте по одной и с метрикой.
+\item
+  Label smoothing, Brier и focal проверялись и не вошли в релизный рецепт.
+\item
+  RPS нужен только для упорядоченного Score.
+\item
+  Permutation KL штрафует за зависимость от порядка и стоит второго forward.
+\item
+  Anchor KL удерживает ответы базы, но тянет к её ошибкам тоже.
+\item
+  AdamW, weight decay 0.01, клиппинг 1.0, OneCycleLR с warmup 10\%.
+\item
+  Голова может иметь отдельный \texttt{-\/-head\_lr}, потому что учится с нуля.
+\item
+  Норма градиента до клиппинга --- такой же сигнал, как loss.
+\item
+  Отрицательный результат фиксируется, а не переоткрывается без новой гипотезы.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Обучите модель с \texttt{-\/-label\_smoothing\ 0}, \texttt{0.05} и \texttt{0.1}. Сравните ECE и accuracy на development.
+\item
+  Включите \texttt{-\/-perm\_kl\ 0.1} и сравните \texttt{permutation.flip\_rate} с базовым прогоном на 30 вопросах.
+\item
+  Включите \texttt{-\/-ord\_w\ 0.5} для Score-вопроса. Как меняется средний RPS и распределение по уровням?
+\item
+  Постройте якоря и обучите с \texttt{-\/-anchor\_w\ 0.1}. Сравните перенос на другом сьюте.
+\item
+  Прочитайте \texttt{training\_metrics.json} своего прогона. На каком шаге норма градиента максимальна и почему?
+\item
+  Запустите прогон с lr в два раза больше и в два раза меньше. Что происходит с loss и grad?
+\item
+  Сравните \texttt{-\/-batch\ 4\ -\/-accum\ 2} и \texttt{-\/-batch\ 8\ -\/-accum\ 1} при одинаковом эффективном батче. Отличаются ли кривые?
+\item
+  Возьмите одну из «отрицательных» идей и сформулируйте, при каких данных она могла бы сработать. Что вы измените в эксперименте?
+\end{enumerate}

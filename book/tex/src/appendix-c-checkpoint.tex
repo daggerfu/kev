@@ -1,0 +1,284 @@
+\texttt{head.pt} --- маленький файл, который делает каталог чекпоинтом. В нём нет весов бэкбона (они в отдельном адаптере или шардах), но есть всё, без чего загрузчик не соберёт модель: поля \texttt{Meta}, состояние pointer head и температура калибровки. Если \texttt{head.pt} потерян или поля расходятся с файлами, чекпоинт не загрузится или загрузится неправильно.
+
+Это приложение --- референс формата. Источник истины --- \texttt{kev/checkpoint.py} (\texttt{Meta}, \texttt{read\_meta}, \texttt{write\_meta}, \texttt{Checkpoint}). Всё, что описано ниже, проверено по коду; примеры значений иллюстративны, а не взяты из конкретного релиза.
+
+\section{Минимальный состав run}
+
+Чекпоинт --- не весь run, а его загружаемая часть. Отчёт и строки лежат рядом, потому что без них нельзя воспроизвести числа.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+runs/\PYGZlt{}name\PYGZgt{}/
+  checkpoint/
+    head.pt
+    adapter\PYGZus{}config.json          \PYGZsh{} LoRA run
+    adapter\PYGZus{}model.safetensors    \PYGZsh{} LoRA run
+    config.json                  \PYGZsh{} full\PYGZhy{}weight run
+    model*.safetensors           \PYGZsh{} full\PYGZhy{}weight run
+    tokenizer.json ...           \PYGZsh{} всегда
+  report.json                    \PYGZsh{} после benchmark
+  rows.json                      \PYGZsh{} построчные логиты
+  predictions.jsonl              \PYGZsh{} сырые ответы
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{head.pt} есть в обоих типах. Различаются только веса бэкбона: адаптер для LoRA, шарды для full-weight. Токенизатор всегда берётся из базы, но копия в каталоге нужна, чтобы чекпоинт был самодостаточным.
+
+\section{Что лежит в файле}
+
+\texttt{head.pt} --- это \texttt{torch.save} словаря. При чтении \texttt{Meta.from\_dict} отделяет известные поля от остального: известные получают типы по умолчанию, остальное складывается в \texttt{extra} без потерь.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{base}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}   \PYG{c+c1}{\PYGZsh{} HF id базовой модели}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{base\PYGZus{}revision}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZlt{}sha\PYGZgt{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}         \PYG{c+c1}{\PYGZsh{} commit базы; null допустим для старых}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{lora}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{16}\PYG{p}{,}                       \PYG{c+c1}{\PYGZsh{} ранг LoRA; 0 у full\PYGZhy{}weight}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{head\PYGZus{}dim}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{256}\PYG{p}{,}                  \PYG{c+c1}{\PYGZsh{} размерность pointer head}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}isolation}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{False}\PYG{p}{,}        \PYG{c+c1}{\PYGZsh{} изоляция вариантов}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{special\PYGZus{}embeddings}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{False}\PYG{p}{,}      \PYG{c+c1}{\PYGZsh{} обучаемые спец\PYGZhy{}эмбеддинги}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{weights\PYGZus{}dtype}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{bf16}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}          \PYG{c+c1}{\PYGZsh{} тип весов бэкбона при обучении}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{temperature}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mf}{1.38}\PYG{p}{,}              \PYG{c+c1}{\PYGZsh{} температура калибровки}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{holdout}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{p}{]}\PYG{p}{,}                    \PYG{c+c1}{\PYGZsh{} исключённые источники}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{weights}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{lora}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}                \PYG{c+c1}{\PYGZsh{} \PYGZdq{}lora\PYGZdq{} | \PYGZdq{}full\PYGZdq{}}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{head}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.} \PYG{p}{\PYGZcb{}}\PYG{p}{,}                  \PYG{c+c1}{\PYGZsh{} state\PYGZus{}dict pointer head}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{temperature\PYGZus{}fit}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.} \PYG{p}{\PYGZcb{}}\PYG{p}{,}       \PYG{c+c1}{\PYGZsh{} OOF\PYGZhy{}отчёт (в extra)}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{args}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.} \PYG{p}{\PYGZcb{}}\PYG{p}{,}                  \PYG{c+c1}{\PYGZsh{} аргументы обучения (в extra)}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{suite\PYGZus{}sha256}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZlt{}sha\PYGZgt{}}\PYG{l+s+s2}{\PYGZdq{}}           \PYG{c+c1}{\PYGZsh{} хеш manifest suite (в extra)}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{Meta.KNOWN} перечисляет девять полей плюс \texttt{base}: \texttt{base}, \texttt{head}, \texttt{base\_revision}, \texttt{lora}, \texttt{head\_dim}, \texttt{option\_isolation}, \texttt{special\_embeddings}, \texttt{weights\_dtype}, \texttt{temperature}, \texttt{holdout}, \texttt{weights}. Всё, чего нет в этом списке, не теряется: \texttt{from\_dict} кладёт это в \texttt{extra}, а \texttt{to\_dict} возвращает обратно. Поэтому \texttt{scripts/calibrate\_checkpoint.py} может прочитать файл, обновить \texttt{temperature} и \texttt{temperature\_fit}, записать обратно, не разрушив \texttt{args} и \texttt{init\_source}.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{checkpoint}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{read\PYGZus{}meta}\PYG{p}{,} \PYG{n}{write\PYGZus{}meta}
+
+\PYG{n}{meta} \PYG{o}{=} \PYG{n}{read\PYGZus{}meta}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{runs/kev\PYGZhy{}4b/checkpoint}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{meta}\PYG{o}{.}\PYG{n}{base}\PYG{p}{,} \PYG{n}{meta}\PYG{o}{.}\PYG{n}{weights}\PYG{p}{,} \PYG{n}{meta}\PYG{o}{.}\PYG{n}{temperature}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{meta}\PYG{o}{.}\PYG{n}{extra}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{args}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{lr}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}
+\PYG{n}{meta}\PYG{o}{.}\PYG{n}{temperature} \PYG{o}{=} \PYG{l+m+mf}{1.42}
+\PYG{n}{write\PYGZus{}meta}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{runs/kev\PYGZhy{}4b/checkpoint}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{meta}\PYG{p}{)}   \PYG{c+c1}{\PYGZsh{} extra сохраняется}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Поля \texttt{Meta}}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что означает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{base} & \texttt{str} & обязательно & Hub id базовой модели. Токенизатор всегда берётся отсюда. \\
+\texttt{head} & \texttt{dict\ \textbackslash{}\textbar{}\ None} & \texttt{None} & \texttt{state\_dict} pointer head; грузится в \texttt{m.head}. \\
+\texttt{base\_revision} & \texttt{str\ \textbackslash{}\textbar{}\ None} & \texttt{None} & Commit базы. Проверяется при \texttt{warm\_start}. \\
+\texttt{lora} & \texttt{int} & \texttt{0} & Ранг LoRA; \texttt{0} у full-weight. \\
+\texttt{head\_dim} & \texttt{int} & \texttt{256} & Размерность головы; должна совпадать у \texttt{-\/-init\_from}. \\
+\texttt{option\_isolation} & \texttt{bool} & \texttt{False} & Изоляция вариантов; требует packed mask. \\
+\texttt{special\_embeddings} & \texttt{bool} & \texttt{False} & Обучаемые спец-эмбеддинги; влияет на совместимость. \\
+\texttt{weights\_dtype} & \texttt{str} & \texttt{"fp32"} & \texttt{fp32} или \texttt{bf16}; bf16-чекпоинты грузятся bf16. \\
+\texttt{temperature} & \texttt{float} & \texttt{1.0} & Температура, применяемая \texttt{PointerHead} в eval. \\
+\texttt{holdout} & \texttt{list} & \texttt{{[}{]}} & Источники, исключённые из обучения; используется в отчётах. \\
+\texttt{weights} & \texttt{str} & \texttt{"lora"} & \texttt{"lora"} или \texttt{"full"}; должен совпадать с файлами. \\
+\end{longtable}
+
+Два поля чаще всего вызывают ошибки. \texttt{weights} --- потому что загрузчик сверяет его с содержимым каталога: если \texttt{head.pt} говорит \texttt{"lora"}, а \texttt{adapter\_config.json} нет, будет \texttt{ValueError}. \texttt{base\_revision} --- потому что \texttt{-\/-init\_from} сравнивает архитектурные поля \texttt{COMPAT\_FIELDS} до загрузки; несовпадение базы или ревизии --- ошибка, а не «загрузим что получится».
+
+\texttt{special\_embeddings} и \texttt{option\_isolation} входят в \texttt{COMPAT\_FIELDS} вместе с \texttt{base}, \texttt{base\_revision}, \texttt{lora}, \texttt{head\_dim} и \texttt{weights}. Это защита от частичной загрузки: \texttt{peft} и \texttt{load\_state\_dict(strict=False)} молча пропускают несовпадающие ключи, и модель с половиной весов всё равно обучается и выдаёт loss.
+
+\section{Файлы LoRA и full-weight}
+
+Формат каталога определяется наличием файлов, а \texttt{Meta.weights} должен с ним согласовываться.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Обязательные файлы
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что грузится
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+LoRA & \texttt{head.pt}, \texttt{adapter\_config.json}, \texttt{adapter\_model.safetensors}, токенизатор & База по \texttt{meta.base} + адаптер; merge по \texttt{LoadOptions.merge} \\
+Full-weight & \texttt{head.pt}, \texttt{config.json}, \texttt{model*.safetensors} (shards + index), токенизатор & Бэкбон из каталога, без merge \\
+\end{longtable}
+
+\texttt{Checkpoint.full} --- свойство, которое возвращает \texttt{True} для full-weight и проверяет согласие с \texttt{head.pt}. \texttt{Checkpoint.shards()} --- отсортированный \texttt{glob("model*.safetensors")}; \texttt{weights\_sha256()} считает либо sha256 адаптера, либо sha256 по строке \texttt{name:hash} каждого шарда. Это то, что \texttt{warm\_start} записывает в провенанс как \texttt{weights\_sha256}.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} LoRA}
+runs/kev\PYGZhy{}4b/checkpoint/
+\PYG{+w}{  }adapter\PYGZus{}config.json
+\PYG{+w}{  }adapter\PYGZus{}model.safetensors
+\PYG{+w}{  }head.pt
+\PYG{+w}{  }tokenizer.json\PYG{+w}{ }tokenizer\PYGZus{}config.json\PYG{+w}{ }...
+
+\PYG{c+c1}{\PYGZsh{} full\PYGZhy{}weight}
+runs/r19\PYGZhy{}27b/00\PYGZhy{}trial\PYGZhy{}0/checkpoint/
+\PYG{+w}{  }config.json
+\PYG{+w}{  }model.safetensors.index.json
+\PYG{+w}{  }model\PYGZhy{}00001\PYGZhy{}of\PYGZhy{}000NN.safetensors
+\PYG{+w}{  }head.pt
+\PYG{+w}{  }tokenizer.json\PYG{+w}{ }tokenizer\PYGZus{}config.json\PYG{+w}{ }...
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{kev.publish} использует ту же логику: для LoRA публикует адаптер, для full-weight --- \texttt{config.json} и все шарды. Всегда едут \texttt{head.pt}, токенизатор и \texttt{eval.json}; \texttt{train.log} добавляется, если найден.
+
+\begin{kevcallout}{Ловушка}{trap}
+Full-weight чекпоинт всегда грузится bf16 и несвёрнутым, даже если вы просите \texttt{KEV\_DTYPE=fp32}. \texttt{\_full\_torch} ставит \texttt{dtype=opts.dtype\ or\ torch.bfloat16}, а \texttt{lora\_scale\ !=\ 1} для full-weight --- ошибка, потому что интерполировать нечего. Не ждите, что \texttt{KEV\_DTYPE=fp32} превратит 27B в fp32-модель: он либо upcast'нет веса (и не влезет), либо оставит bf16.
+\end{kevcallout}
+
+\section{Температура и OOF-отчёт}
+
+\texttt{PointerHead} применяет \texttt{head.pt{[}"temperature"{]}} только в eval-режиме. \texttt{scripts/calibrate\_checkpoint.py} подбирает одну T на development-строках, пишет её в \texttt{Meta.temperature} и складывает отчёт в \texttt{Meta.extra{[}"temperature\_fit"{]}}.
+
+Структура отчёта:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{rows}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{runs/.../development/rows.json}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{n}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{656}\PYG{p}{,}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{method}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{grid}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}                 \PYG{c+c1}{\PYGZsh{} TEMPERATURE\PYGZus{}FIT\PYGZus{}METHOD}
+  \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cross\PYGZus{}validation}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{raw}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}           \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{n}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ece}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{brier}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{nll}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,}
+                      \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{confident\PYGZus{}error\PYGZus{}rate}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{coverage\PYGZus{}at\PYGZus{}5pct\PYGZus{}error}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{out\PYGZus{}of\PYGZus{}fold}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}   \PYG{p}{\PYGZob{}} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.} \PYG{n}{те} \PYG{n}{же} \PYG{n}{ключи} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.} \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ece\PYGZus{}ci95}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}      \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{raw}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{n}{lo}\PYG{p}{,} \PYG{n}{hi}\PYG{p}{]}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{out\PYGZus{}of\PYGZus{}fold}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{n}{lo}\PYG{p}{,} \PYG{n}{hi}\PYG{p}{]}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{delta}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{n}{lo}\PYG{p}{,} \PYG{n}{hi}\PYG{p}{]}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{separated}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}     \PYG{k+kc}{True}\PYG{p}{,}          \PYG{c+c1}{\PYGZsh{} интервал delta не накрывает ноль}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{temperatures}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}  \PYG{p}{[}\PYG{l+m+mf}{1.31}\PYG{p}{,} \PYG{l+m+mf}{1.37}\PYG{p}{,} \PYG{l+m+mf}{1.40}\PYG{p}{,} \PYG{l+m+mf}{1.35}\PYG{p}{,} \PYG{l+m+mf}{1.39}\PYG{p}{]}\PYG{p}{,}   \PYG{c+c1}{\PYGZsh{} по фолдам}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{folds}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}         \PYG{l+m+mi}{5}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{seed}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}          \PYG{l+m+mi}{0}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{samples}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}       \PYG{l+m+mi}{1000}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{groups}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}        \PYG{l+m+mi}{123}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{unit}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}          \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{source\PYGZhy{}stratified (source, group); ...}\PYG{l+s+s2}{\PYGZdq{}}
+  \PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ключевое различие: \texttt{temperature} --- это T, подобранная на \textbf{всех} development-строках и записанная в чекпоинт; \texttt{cross\_validation.out\_of\_fold} --- честная оценка, где для каждой строки T подбиралась без неё. \texttt{separated=True} означает, что OOF-калибровка статистически отличима от сырых логитов; \texttt{False} --- что на этих данных выигрыш не доказан.
+
+\texttt{fit\_temperature} минимизирует NLL по сетке из 81 точки на \texttt{0.25..4} (см. \texttt{kev/metrics.py}). Это не меняет argmax: температура монотонна, поэтому accuracy до и после совпадает, а ECE/Brier/NLL меняются.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }scripts/calibrate\PYGZus{}checkpoint.py\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/night2\PYGZhy{}9b\PYGZhy{}du/00\PYGZhy{}trial\PYGZhy{}0/checkpoint\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}rows\PYG{+w}{ }runs/night2\PYGZhy{}9b\PYGZhy{}du/00\PYGZhy{}trial\PYGZhy{}0/development/rows.json\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}transfer\PYG{+w}{ }runs/night2\PYGZhy{}9b\PYGZhy{}du/00\PYGZhy{}trial\PYGZhy{}0/transfer/rows.json
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{-\/-temperature} пропускает подбор и CV, записывая заданное значение (полезно для воспроизведения). \texttt{-\/-transfer} только печатает до/после, никогда не подбирает T на переносе.
+
+\section{\texttt{LoadOptions} и загрузка}
+
+\texttt{Checkpoint.load(device,\ opts)} --- единственный путь от файлов к модели. Он выбирает backend (\texttt{backend()}), грузит токенизатор из базы, собирает \texttt{DecisionModel} или \texttt{MLXDecisionModel}, применяет LoRA или full-веса, грузит голову и ставит температуру.
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Поле \texttt{LoadOptions} & По умолчанию & Влияет на \texttt{head.pt}? \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{dtype} & \texttt{None} (fp32) & Нет; но bf16 меняет числа \\
+\texttt{merge} & \texttt{True} & Нет; только на способ загрузки LoRA \\
+\texttt{attn} & \texttt{None} & Нет \\
+\texttt{lora\_scale} & \texttt{1.0} & Нет; интерполирует веса \\
+\texttt{temperature} & \texttt{None} (из \texttt{head.pt}) & Переопределяет T в памяти \\
+\texttt{backend} & \texttt{None} (torch) & Нет \\
+\texttt{cuda\_graphs} & \texttt{None} (off) & Нет \\
+\texttt{fused} & \texttt{None} (off) & Нет \\
+\end{longtable}
+
+Порядок применения температуры: \texttt{m.head.temperature\ =\ meta.temperature\ if\ opts.temperature\ is\ None\ else\ opts.temperature}. То есть \texttt{KEV\_TEMPERATURE} переопределяет файл, а не переписывает его. \texttt{KEV\_TEMPERATURE=1.0} даёт сырые логиты, не трогая \texttt{head.pt}.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{checkpoint}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Checkpoint}\PYG{p}{,} \PYG{n}{LoadOptions}
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+
+\PYG{n}{ck} \PYG{o}{=} \PYG{n}{Checkpoint}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{jaredpalmer/kev\PYGZhy{}4b}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{ck}\PYG{o}{.}\PYG{n}{meta}\PYG{o}{.}\PYG{n}{base}\PYG{p}{,} \PYG{n}{ck}\PYG{o}{.}\PYG{n}{meta}\PYG{o}{.}\PYG{n}{weights}\PYG{p}{,} \PYG{n}{ck}\PYG{o}{.}\PYG{n}{meta}\PYG{o}{.}\PYG{n}{temperature}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{ck}\PYG{o}{.}\PYG{n}{weights\PYGZus{}sha256}\PYG{p}{(}\PYG{p}{)}\PYG{p}{[}\PYG{p}{:}\PYG{l+m+mi}{16}\PYG{p}{]}\PYG{p}{)}
+
+\PYG{n}{tok}\PYG{p}{,} \PYG{n}{model} \PYG{o}{=} \PYG{n}{ck}\PYG{o}{.}\PYG{n}{load}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{LoadOptions}\PYG{p}{(}\PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{bfloat16}\PYG{p}{,} \PYG{n}{temperature}\PYG{o}{=}\PYG{l+m+mf}{1.0}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Проверка целостности}
+
+Перед публикацией или сравнением пройдите шесть проверок.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Проверка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Команда / поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ожидание
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{head.pt} читается & \texttt{read\_meta(run)} & нет исключения \\
+\texttt{weights} согласован & \texttt{Checkpoint(run).full} & не бросает \texttt{ValueError} \\
+Голова загружается & \texttt{ck.load(device)} & \texttt{load\_state\_dict} без ошибок \\
+Температура есть & \texttt{meta.temperature} & число \textgreater{} 0 \\
+OOF-отчёт есть & \texttt{meta.extra{[}"temperature\_fit"{]}{[}"cross\_validation"{]}} & \texttt{separated} и интервалы \\
+Провенанс есть & \texttt{meta.extra{[}"args"{]}}, \texttt{suite\_sha256}, \texttt{init\_source} & заполнены \\
+\end{longtable}
+
+Если \texttt{head.pt} от older-чекпоинта не содержит \texttt{weights}, \texttt{Meta} подставит \texttt{"lora"}. Это совпадёт с адаптером, но для старого full-weight каталога без \texttt{weights} загрузчик может ошибиться. Поэтому новые чекпоинты всегда пишут \texttt{weights} явно (\texttt{kev.train} делает это в \texttt{Meta(...)}).
+
+\section{Что коммитить}
+
+В git едут модель-карта, маленькие отчёты, манифесты и \texttt{head.pt} только если он не содержит весов бэкбона. Не едут сами веса, сырые партиции и приватные артефакты: для них есть Hub и volume. Проверка простая: если файл больше десятков мегабайт или меняется при каждом запуске, ему не место в репозитории. \texttt{.gitignore} уже исключает \texttt{runs/}, кроме ledgers, отчётов и provenance.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Прочитайте \texttt{head.pt} любого локального чекпоинта через \texttt{read\_meta}. Выпишите все ключи \texttt{extra} и объясните, какие из них нужны для провенанса.
+\item
+  Создайте копию LoRA-чекпоинта, удалите \texttt{adapter\_config.json} и попробуйте загрузить. Прочитайте ошибку \texttt{Checkpoint.full} и восстановите файл.
+\item
+  Подберите температуру на development-строках с \texttt{-\/-folds\ 3} и \texttt{-\/-folds\ 5}. Сравните \texttt{temperatures} и \texttt{separated}. Насколько вывод зависит от числа фолдов?
+\item
+  Сравните \texttt{weights\_sha256()} для LoRA и full-weight чекпоинтов. Что именно хешируется в каждом случае?
+\item
+  Загрузите чекпоинт с \texttt{LoadOptions(temperature=1.0)} и с \texttt{LoadOptions()}. Сравните вероятности и argmax. Объясните, почему accuracy не меняется.
+\end{enumerate}

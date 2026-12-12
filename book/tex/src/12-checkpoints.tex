@@ -1,0 +1,379 @@
+Чекпоинт --- это не только веса. Это каталог, в котором лежит адаптер или полный backbone, \texttt{head.pt} с метаданными и температурой, токенизатор и сведения о том, как всё это собирать. Если открыть каталог наугад, можно загрузить несовместимую голову, взять не ту ревизию базы или потерять калибровку. \texttt{kev/checkpoint.py} --- единственное место, которое знает раскладку; все остальные входы (\texttt{kev.serve}, \texttt{kev.benchmark}, \texttt{kev.train\ -\/-init\_from}, \texttt{kev.publish}, Space) идут через него.
+
+В этой главе --- из чего состоит чекпоинт, как загрузчик решает, LoRA это или full-weight, какие опции меняют загрузку и где находятся ловушки.
+
+\section{Два вида чекпоинта}
+
+Kev выпускает два разных формата, и они не взаимозаменяемы:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Формат
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что лежит в каталоге
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как обучался
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как загружается
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+LoRA & \texttt{adapter\_config.json}, \texttt{adapter\_model.safetensors}, \texttt{head.pt} & \texttt{kev.train} без \texttt{-\/-full\_ft} & База + адаптер, адаптер можно слить \\
+Full-weight & \texttt{config.json}, \texttt{model*.safetensors}, \texttt{head.pt} & \texttt{kev.train\ -\/-full\_ft\ 1} & Backbone из каталога, ничего не сливается \\
+\end{longtable}
+
+Токенизатор в обоих случаях берётся от базовой модели, а не из каталога: Kev не меняет словарь, поэтому копия токенизатора в чекпоинте была бы лишней. \texttt{base} и \texttt{base\_revision} в \texttt{head.pt} говорят, откуда его брать.
+
+\texttt{Checkpoint.full} проверяет раскладку и сверяет её с \texttt{head.pt{[}"weights"{]}}. Если файлы говорят «адаптер», а метаданные --- «full», загрузка падает с явной ошибкой. Это защита от наполовину скопированного каталога.
+
+\section{\texttt{head.pt} и \texttt{Meta}}
+
+\texttt{head.pt} --- это \texttt{torch.save} словаря. \texttt{Meta} описывает известные поля, а всё остальное складывает в \texttt{extra}, чтобы чтение-запись не теряла тренировочные аргументы, хеши и отчёт по температуре.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Смысл
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{base} & str & Hub id базовой модели \\
+\texttt{base\_revision} & str или None & Ревизия базы; пин для воспроизводимости \\
+\texttt{head} & dict & \texttt{state\_dict} pointer head \\
+\texttt{lora} & int & Ранг LoRA; 0 для full-weight \\
+\texttt{head\_dim} & int & Размерность pointer head (по умолчанию 256) \\
+\texttt{option\_isolation} & bool & Обучен ли с изолированными опциями \\
+\texttt{special\_embeddings} & bool & Обучались ли embedding-и служебных токенов \\
+\texttt{weights\_dtype} & str & \texttt{fp32} или \texttt{bf16}; в каком dtype хранился backbone \\
+\texttt{temperature} & float & Калибровка, применяемая \texttt{PointerHead} в eval \\
+\texttt{holdout} & list & Источники, исключённые из обучения \\
+\texttt{weights} & str & \texttt{lora} или \texttt{full} \\
+\texttt{extra} & dict & Всё остальное: args, suite hash, \texttt{temperature\_fit}, \texttt{init\_from} \\
+\end{longtable}
+
+\texttt{read\_meta(run)} загружает словарь на CPU, \texttt{write\_meta} сохраняет обратно. \texttt{Meta.to\_dict} ставит известные поля выше случайных ключей из \texttt{extra}: если в старом чекпоинте остался мусорный \texttt{temperature}, он не переопределит настоящее значение.
+
+Температура --- самое важное поле для продакшена. \texttt{Checkpoint.load} делает:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{m}\PYG{o}{.}\PYG{n}{head}\PYG{o}{.}\PYG{n}{load\PYGZus{}state\PYGZus{}dict}\PYG{p}{(}\PYG{n}{meta}\PYG{o}{.}\PYG{n}{head}\PYG{p}{)}
+\PYG{n}{m}\PYG{o}{.}\PYG{n}{head}\PYG{o}{.}\PYG{n}{temperature} \PYG{o}{=} \PYG{n}{meta}\PYG{o}{.}\PYG{n}{temperature} \PYG{k}{if} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{temperature} \PYG{o+ow}{is} \PYG{k+kc}{None} \PYG{k}{else} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{temperature}
+\end{Verbatim}
+\end{kevcodebox}
+
+То есть по умолчанию вы получаете откалиброванные вероятности, а \texttt{KEV\_TEMPERATURE=1.0} --- сырые логиты. Это не «настройка качества»: argmax не меняется, меняются только confidence и производные метрики.
+
+\section{Как загрузчик выбирает путь}
+
+\texttt{Checkpoint.load(device,\ opts)} делает четыре шага:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  определяет backend (\texttt{torch} или \texttt{mlx});
+\item
+  загружает токенизатор от \texttt{meta.base} с \texttt{meta.base\_revision};
+\item
+  загружает backbone и голову;
+\item
+  ставит \texttt{eval()} и температуру.
+\end{enumerate}
+
+Для LoRA путь такой: \texttt{DecisionModel} создаёт базу, затем \texttt{PeftModel.from\_pretrained} накладывает адаптер. Если \texttt{opts.merge}, вызывается \texttt{merge\_and\_unload}, и адаптер исчезает --- остаются слитые веса. Если адаптер обучал token embeddings, слияние отключается: такие веса нельзя свернуть в матрицу.
+
+Для full-weight путь другой: \texttt{DecisionModel(...,\ weights=self.path)} загружает сохранённый backbone вместо базы. \texttt{lora\_scale} для full-weight запрещён --- интерполировать нечего.
+
+\texttt{weights\_sha256()} даёт провенанс: sha256 файла адаптера или хеш от конкатенации имён и хешей всех шардов. Это значение попадает в отчёты и \texttt{-\/-init\_from}, чтобы можно было доказать, с какого чекпоинта начато обучение.
+
+\begin{kevcallout}{Под капотом}{accent}
+\texttt{resolve\_run} принимает локальный каталог или Hub id вида \texttt{jaredpalmer/kev-4b@tag}. Для Hub он скачивает только \texttt{*.json}, \texttt{*.safetensors}, \texttt{*.pt}, \texttt{*.txt}, \texttt{*.jinja} и кеширует. Тег --- это ревизия; \texttt{@qwen3} и \texttt{@v7-base} в карточках Kev указывают именно на неё.
+\end{kevcallout}
+
+\section{\texttt{LoadOptions}: одна таблица вместо флагов}
+
+\texttt{LoadOptions} --- dataclass, который описывает, как именно загружать. CLI читает его из \texttt{KEV\_*}, библиотека передаёт явно. Значения по умолчанию --- «точный путь», на котором посчитаны опубликованные числа: fp32, merged, eager на не-CUDA, без графов и fused.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значения
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{dtype} & \texttt{fp32}, \texttt{bf16}, \texttt{fp16}, None & None → fp32 & Точность вычислений и весов \\
+\texttt{merge} & bool & True & Слить LoRA в базу \\
+\texttt{attn} & \texttt{sdpa}, \texttt{eager}, None & None → sdpa на CUDA, eager иначе & Backend внимания \\
+\texttt{lora\_scale} & float & 1.0 & WiSE-FT интерполяция базы и адаптера \\
+\texttt{temperature} & float, None & None → из \texttt{head.pt} & Переопределить калибровку \\
+\texttt{backend} & \texttt{torch}, \texttt{mlx}, \texttt{auto}, None & None → torch & Движок \\
+\texttt{cuda\_graphs} & bool, None & None → off & CUDA-graph replay для serving \\
+\texttt{fused} & bool, None & None → off & Fused Qwen3.5 ядра на CUDA \\
+\end{longtable}
+
+\texttt{kev.serve} меняет дефолты: на не-CPU ставит bf16, на CUDA включает graphs и fused, на MPS выбирает \texttt{auto} (MLX для гибридных баз). Это сделано для latency, а не для протокола: \texttt{KEV\_DTYPE=fp32\ KEV\_CUDA\_GRAPHS=0\ KEV\_FUSED=0\ KEV\_BACKEND=torch} возвращает точный путь.
+
+\section{Переменные окружения}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Переменная
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значения
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Дефолт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Эффект
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{KEV\_DTYPE} & \texttt{bf16}, \texttt{fp16}, \texttt{fp32} & не задана → fp32 & Точность загрузки \\
+\texttt{KEV\_MERGE} & \texttt{0}, \texttt{1} & \texttt{1} & \texttt{0} оставляет LoRA неслитой (только torch) \\
+\texttt{KEV\_ATTN} & \texttt{sdpa}, \texttt{eager} & по устройству & Backend внимания \\
+\texttt{KEV\_LORA\_SCALE} & float & \texttt{1.0} & Смешивание базовых и адаптированных весов \\
+\texttt{KEV\_TEMPERATURE} & float & из \texttt{head.pt} & \texttt{1.0} --- сырые логиты \\
+\texttt{KEV\_BACKEND} & \texttt{torch}, \texttt{mlx}, \texttt{auto} & \texttt{torch} (serve: \texttt{auto}) & Движок \\
+\texttt{KEV\_CUDA\_GRAPHS} & \texttt{0}, \texttt{1} & off (serve: on CUDA) & Графы для serving \\
+\texttt{KEV\_FUSED} & \texttt{0}, \texttt{1} & off (serve: on CUDA) & Fused-ядра \\
+\texttt{KEV\_PREFIX\_CACHE} & int & \texttt{4} & Сколько state-префиксов держать \\
+\texttt{KEV\_PREFIX\_MIN\_TOKENS} & int & свойство модели & Минимум токенов для кеша \\
+\texttt{KEV\_DATE\_FACTS} & \texttt{0}, \texttt{1} & \texttt{0} & Предобработка дат \\
+\texttt{KEV\_API\_KEY} & строка & не задана & Bearer-авторизация; без неё сервер открыт \\
+\texttt{KEV\_SHAPE\_BUCKET} & int & \texttt{64} & Паддинг форм на MPS; \texttt{1} отключает \\
+\end{longtable}
+
+Правило: окружение --- процесс-глобальное. Если в одном процессе вы обслуживаете два чекпоинта с разными настройками, переменные применятся к обоим. Для разных режимов запускайте разные процессы или передавайте \texttt{LoadOptions} явно.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{KEV\_TEMPERATURE=1.0} не «улучшает точность». Он возвращает сырые логиты: accuracy та же, coverage и confident-error меняются. Если вы сравниваете два прогона, убедитесь, что температура одинаковая, иначе вы сравниваете калибровку, а не модель.
+\end{kevcallout}
+
+\section{Бэкенды: torch, MLX и auto}
+
+\texttt{torch} --- основной путь. На CUDA он использует SDPA, на MPS и CPU --- eager. Это путь, на котором посчитаны все опубликованные числа.
+
+\texttt{mlx} --- Apple Silicon backend (\texttt{kev/mlx\_model.py}). Он загружает гибридный Qwen3.5 через \texttt{mlx-lm}, сливает LoRA в fp32 на CPU и переиспользует энкодер и pointer head Kev. Ограничения жёсткие:
+
+\begin{itemize}
+\tightlist
+\item
+  только LoRA, не full-weight;
+\item
+  только merged (MLX всегда сливает);
+\item
+  только гибридные базы (attention-only на MPS нормально работает через torch);
+\item
+  \texttt{option\_isolation} не поддерживается;
+\item
+  \texttt{dtype} игнорируется: backbone идёт как сохранён, обычно bf16.
+\end{itemize}
+
+\texttt{auto} выбирает MLX, если устройство \texttt{mps}, база гибридная, \texttt{mlx-lm} установлен и fp32 не запрошен явно. Явный \texttt{KEV\_DTYPE=fp32} --- это сигнал «нужен точный путь», и тогда остаётся torch.
+
+\section{Температура: что именно записано в \texttt{head.pt}}
+
+\texttt{temperature} --- скаляр, который \texttt{PointerHead} применяет в eval. Но в \texttt{head.pt} лежит не только он: после калибровки \texttt{Meta.extra} содержит \texttt{temperature\_fit} с отчётом, по которому видно, насколько этому числу можно верить.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле \texttt{temperature\_fit}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что означает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{rows} & Путь к \texttt{rows.json}, на котором фитили \\
+\texttt{n} & Число clean-записей в фит-наборе \\
+\texttt{method} & Метод фита (\texttt{TEMPERATURE\_FIT\_METHOD} из \texttt{kev.metrics}) \\
+\texttt{cross\_validation.temperatures} & Температура, подобранная на каждом фолде \\
+\texttt{cross\_validation.raw} & ECE до калибровки на OOF-предсказаниях \\
+\texttt{cross\_validation.out\_of\_fold} & ECE после калибровки на OOF \\
+\texttt{cross\_validation.ece\_ci95} & Бутстреп-интервалы для raw, OOF и дельты \\
+\texttt{cross\_validation.delta} & Улучшение ECE и его интервал \\
+\texttt{cross\_validation.separated} & Отделён ли ноль от интервала дельты \\
+\end{longtable}
+
+Записанное значение --- всегда фит на всём development-наборе. Кросс-валидация нужна не для выбора другого \texttt{T}, а для проверки: если OOF-улучшение не отделено от нуля, температура подогнана под конкретные строки и в проде может не помочь. \texttt{scripts/calibrate\_checkpoint.py} печатает обе строки, raw и OOF, и пишет отчёт в \texttt{head.pt}.
+
+Фит делается только на development. \texttt{-\/-transfer} в скрипте --- это отчёт «что будет вне домена», а не данные для фита. Если вы фитите на тесте, вы теряете единственное честное измерение, которое у вас есть.
+
+Загрузчик устроен так, что температура применяется по умолчанию:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{m}\PYG{o}{.}\PYG{n}{head}\PYG{o}{.}\PYG{n}{temperature} \PYG{o}{=} \PYG{n}{meta}\PYG{o}{.}\PYG{n}{temperature} \PYG{k}{if} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{temperature} \PYG{o+ow}{is} \PYG{k+kc}{None} \PYG{k}{else} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{temperature}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{KEV\_TEMPERATURE=1.0} возвращает сырые логиты, \texttt{KEV\_TEMPERATURE=0.7} --- ручное значение. Это влияет на \texttt{confidence}, \texttt{Brier}, \texttt{NLL}, \texttt{ECE} и coverage, но не на \texttt{argmax}. Поэтому сравнение двух чекпоинтов при разных температурах --- это сравнение калибровки, а не качества.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{temperature\_fit} --- это провенанс, а не гиперпараметр обучения. Если вы переобучили модель и не перезапустили \texttt{scripts/calibrate\_checkpoint.py}, в \texttt{head.pt} останется старая температура от родителя. Формально модель загрузится, но её вероятности будут откалиброваны для другого чекпоинта. Всегда перекалибровывайте после нового обучения.
+\end{kevcallout}
+
+\section{Merged или unmerged}
+
+Слияние LoRA --- это \texttt{W\ +\ delta}, где \texttt{delta} считается из fp32-адаптера и прибавляется в fp32 с одним округлением до целевого dtype. Поэтому bf16-модель содержит ровно \texttt{round(W\ +\ delta)}, а не результат двух округлений.
+
+\begin{longtable}[]{@{}llll@{}}
+\toprule\noalign{}
+Режим & Память & Скорость & Совпадение с fp32 \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+merged fp32 & Больше & Базовая & Точное \\
+merged bf16 & Меньше & Быстрее \textasciitilde15\% & Ближе, чем unmerged \\
+unmerged bf16 & Меньше & Медленнее & Дальше от fp32 \\
+\end{longtable}
+
+Для Kev-4B на 24 development-записях merged bf16 дал \texttt{max\ \textbar{}dp\textbar{}} 0.017 против 0.029 у unmerged и 0 против 1 смены argmax. Для Kev-27B, который обучался с \texttt{-\/-weights\_dtype\ bf16}, адаптер по умолчанию остаётся несliтым; fused serving сливает его, и расхождение с unmerged составляет \texttt{max\ \textbar{}dp\textbar{}} 0.009 при 0 сменах argmax на 280 вопросах (\texttt{runs/fused-27b-h200}).
+
+\texttt{KEV\_MERGE=0} имеет смысл для отладки и для адаптеров с обучаемыми embeddings. В продакшене merged обычно быстрее и ближе к эталону.
+
+\section{Провенанс: хеши, ревизии и отчёты}
+
+Чекпоинт без провенанса --- это набор весов, про который нельзя доказать, откуда он взялся. Kev пишет провенанс в двух местах: в \texttt{head.pt} при warm start и в отчётах бенчмарка.
+
+\texttt{Checkpoint.weights\_sha256()} возвращает:
+
+\begin{itemize}
+\tightlist
+\item
+  для LoRA --- sha256 файла \texttt{adapter\_model.safetensors};
+\item
+  для full-weight --- sha256 от строки \texttt{"\textless{}имя\textgreater{}:\textless{}sha256\ файла\textgreater{}\textbackslash{}n"} по всем шардам \texttt{model*.safetensors}.
+\end{itemize}
+
+\texttt{-\/-init\_from} добавляет в новый \texttt{head.pt} словарь с \texttt{init\_from}, \texttt{resolved}, \texttt{weights\_sha256}, \texttt{head\_sha256} (sha256 самого \texttt{head.pt} родителя) и числом тензоров. По этим полям можно ответить на вопрос «этот прогон действительно начат с \texttt{kev-4b@tag}?» не полагаясь на память.
+
+Ревизия базы (\texttt{base\_revision}) --- отдельный пин. Hub-тег --- это фиксированная ревизия, а \texttt{main} двигается. Если в \texttt{head.pt} записан \texttt{base} без ревизии и вы загружаете модель сегодня, вы можете получить другую базу, чем та, на которой обучались. Для релизов ревизия пишется явно.
+
+В \texttt{report.json} провенанс другой: там есть \texttt{suite\_sha256}, \texttt{run}, \texttt{split}, \texttt{date\_facts}, \texttt{rotations}, версия температуры и путь к строкам. Этого достаточно, чтобы повторить чтение через \texttt{kev.rounds\ readout}, а не пересчитывать числа вручную.
+
+Перед публикацией сравните \texttt{weights\_sha256()} локального каталога с тем, что записано в отчёте последнего чтения. Если они разошлись, вы публикуете не тот чекпоинт, который измеряли. Это дешёвая проверка, которая ловит самую дорогую ошибку релиза.
+
+\section{\texttt{-\/-init\_from} и проверка совместимости}
+
+Delta-обучение начинается с готового чекпоинта:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }train.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}init\PYGZus{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }2e\PYGZhy{}5\PYG{+w}{ }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/mine
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{Checkpoint.warm\_start} сравнивает \texttt{COMPAT\_FIELDS}: \texttt{base}, \texttt{base\_revision}, \texttt{lora}, \texttt{head\_dim}, \texttt{option\_isolation}, \texttt{special\_embeddings}, \texttt{weights}. Проверка идёт \textbf{до} загрузки тензоров, потому что \texttt{load\_state\_dict(strict=False)} молча пропускает несовпавшие ключи, и половина модели может остаться случайной. После проверки загружаются адаптер (или backbone) и голова, а в новый \texttt{head.pt} попадает провенанс: \texttt{init\_from}, \texttt{weights\_sha256}, \texttt{head\_sha256}, число тензоров.
+
+Если вы меняете \texttt{-\/-lora\_targets}, ранг или \texttt{-\/-head\_dim}, \texttt{-\/-init\_from} не сработает. Это не ограничение, а защита: начать с чекпоинта с другой архитектурой --- значит получить модель, которая обучается и врёт про loss.
+
+\section{Локальный каталог или Hub}
+
+\texttt{Checkpoint} принимает оба варианта, но разница важна для воспроизводимости и для сети.
+
+Локальный каталог --- это то, что лежит в \texttt{runs/\textless{}name\textgreater{}/checkpoint} после обучения или после \texttt{modal\ ...\ pull}. Загрузчик читает файлы напрямую, ничего не скачивает. Это путь для отладки и для сравнения двух прогонов на одной машине.
+
+Hub id (\texttt{jaredpalmer/kev-4b}, \texttt{jaredpalmer/kev-4b@tag}) резолвится через \texttt{resolve\_run}: \texttt{snapshot\_download} с \texttt{allow\_patterns} для \texttt{*.json}, \texttt{*.safetensors}, \texttt{*.pt}, \texttt{*.txt}, \texttt{*.jinja}. Скачивается только это, без датасетов и лишних файлов, в \texttt{HF\_HOME}. Приватные чекпоинты требуют \texttt{hf\ auth\ login} или \texttt{HF\_TOKEN}; без них вы получите ошибку доступа, а не «модель не найдена».
+
+Три правила:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Пиньте ревизию в продакшене.} \texttt{@main} может измениться; \texttt{@tag} или \texttt{@sha} --- нет.
+\item
+  \textbf{Не смешивайте кеш и рабочую копию.} Если вы правите файлы в скачанном каталоге, следующий \texttt{snapshot\_download} может их перезаписать. Правьте исходный прогон, а не кеш.
+\item
+  \textbf{Проверяйте \texttt{base\_revision}.} Локальный \texttt{head.pt} и Hub-база должны указывать на одну ревизию, иначе \texttt{warm\_start} откажется.
+\end{enumerate}
+
+Для офлайновой машины заранее скачайте и базу, и чекпоинт: \texttt{huggingface-cli\ download} с тем же \texttt{allow\_patterns}. Иначе первый запуск попытается выйти в сеть и упадёт.
+
+\texttt{resolve\_run} не проверяет, что скачанный каталог полный. Если \texttt{snapshot\_download} оборвался, \texttt{read\_meta} может найти \texttt{head.pt}, а \texttt{shards()} --- не найти \texttt{model*.safetensors}. Ошибка появится позже, при загрузке весов. Проверяйте целостность каталога до запуска сервера.
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  Чекпоинт --- это каталог: LoRA-адаптер или full backbone, \texttt{head.pt} и метаданные; токенизатор берётся от базы.
+\item
+  \texttt{Meta} фиксирует базу, ревизию, ранг, \texttt{head\_dim}, \texttt{option\_isolation}, dtype, температуру и формат весов.
+\item
+  Загрузчик различает LoRA и full по файлам и сверяет с \texttt{head.pt}; несовпадение --- ошибка.
+\item
+  \texttt{LoadOptions} --- единственный способ описать загрузку; \texttt{KEV\_*} --- его CLI-обёртка.
+\item
+  Дефолты --- точный fp32-путь; serve меняет их на bf16, graphs и fused для latency.
+\item
+  MLX --- только LoRA, merged, гибридные базы; full-weight и \texttt{option\_isolation} требуют torch.
+\item
+  \texttt{KEV\_MERGE=0} только для torch; full-weight хранится в bf16 и ничего не сливает (явный dtype может поднять его в fp32).
+\item
+  \texttt{-\/-init\_from} проверяет архитектуру до загрузки и пишет провенанс.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Откройте \texttt{head.pt} локального чекпоинта и выпишите все поля \texttt{Meta}. Какие из них влияют на загрузку, а какие --- только на отчёт?
+\item
+  Сравните \texttt{weights\_sha256()} для LoRA и full-weight чекпоинта. Как считается хеш в каждом случае?
+\item
+  Загрузите один чекпоинт с \texttt{KEV\_MERGE=1} и \texttt{KEV\_MERGE=0}. Сравните \texttt{p} на 20 записях. Где разница больше --- на коротких или длинных state?
+\item
+  Попробуйте \texttt{KEV\_BACKEND=mlx} на attention-only базе. Какую ошибку вы получите и почему?
+\item
+  Запустите \texttt{-\/-init\_from} с другим \texttt{-\/-head\_dim}. На каком шаге упадёт и что именно проверит загрузчик?
+\item
+  Объясните, почему \texttt{KEV\_TEMPERATURE=1.0} не меняет accuracy. Проверьте на \texttt{rows.json}: сравните argmax до и после.
+\item
+  Составьте таблицу «задача → backend → dtype → merge» для трёх сценариев: Mac 32 ГБ, H100 serving, CPU-отладка.
+\end{enumerate}

@@ -1,0 +1,358 @@
+Пора собрать всё вместе. В этой главе один проект проходит путь от интервью до работающего эндпоинта: четыре решения по логистическому исключению (exception), 2 400 размеченных кейсов, базовая линия на правилах, delta-обучение, калибровка, парное сравнение с родителем, порог автоматизации, деплой и мониторинг. Это не учебная игрушка: та же последовательность шагов работает для любой задачи, где решение выбирается из закрытого списка.
+
+Числа в отчётах ниже --- иллюстративные. Они показывают форму результата и порядок величин, а не измерение конкретного чекпоинта Kev: пилот на 2 400 кейсах здесь не прогонялся. Всё, что можно проверить в репозитории, помечено источником. Свои числа вы получите, выполнив команды на своих данных.
+
+\section{Задача и первый артефакт}
+
+Оператор логистики хочет автоматически разбирать исключения по доставкам: часть кейсов отправлять в нужную очередь, часть --- закрывать стандартным действием, а рискованные --- эскалировать человеку. Текущий процесс: оператор читает трек-шipment, статус перевозчика, SLA, заметки склада и историю клиента, затем выбирает очередь, решает, нужен ли ручной review, и выставляет приоритет. Среднее время ручной обработки --- около 7 минут; на 2 400 исключений в месяц это 280 часов.
+
+Первый артефакт --- одна запись в том виде, в каком она пойдёт в модель:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Shipment: SHP\PYGZhy{}88231\PYGZbs{}nCarrier: NovaPost\PYGZbs{}nStatus: delivered\PYGZus{}to\PYGZus{}wrong\PYGZus{}pickup\PYGZus{}point\PYGZbs{}nSLA: 24h\PYGZbs{}nCustomer: business\PYGZbs{}nNote: Recipient says pickup point is closed and package is missing.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}options\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}carrier\PYGZus{}ops\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}warehouse\PYGZus{}ops\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}customer\PYGZus{}care\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}fraud\PYGZus{}review\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{              }\PYG{n+nt}{\PYGZdq{}needs\PYGZus{}human\PYGZus{}review\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{              }\PYG{n+nt}{\PYGZdq{}priority\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}options\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}low\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}medium\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}high\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}critical\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{              }\PYG{n+nt}{\PYGZdq{}safe\PYGZus{}auto\PYGZus{}action\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}options\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}none\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}request\PYGZus{}carrier\PYGZus{}trace\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}notify\PYGZus{}customer\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}open\PYGZus{}return\PYGZdq{}}\PYG{p}{]\PYGZcb{}\PYGZcb{},}
+\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}answers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}carrier\PYGZus{}ops\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}needs\PYGZus{}human\PYGZus{}review\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{true}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}priority\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}critical\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}safe\PYGZus{}auto\PYGZus{}action\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}request\PYGZus{}carrier\PYGZus{}trace\PYGZdq{}}\PYG{p}{\PYGZcb{}\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Пять полей \texttt{state} здесь выбраны не случайно. \texttt{status} и \texttt{note} несут причину исключения; \texttt{carrier} и \texttt{SLA} определяют очередь и срочность; \texttt{customer} влияет на приоритет и допустимость авто-действия. Внутренние ID системы маршрутизации, полное имя получателя, номер телефона и адрес не входят: они не помогают решению и создают риск утечки.
+
+\section{Интервью}
+
+Перед разметкой --- пять вопросов владельцу процесса. Они звучат просто, но на них обычно уходит больше времени, чем на обучение.
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Какое решение принимаете?} «Куда отправить кейс, нужен ли человек, какой приоритет и можно ли безопасно запустить стандартное действие». Четыре решения --- четыре вопроса.
+\item
+  \textbf{Какой вход доступен в момент решения?} Только данные, которые есть до действия: статус перевозчика, SLA, тип клиента, заметка, история инцидента. Не итог расследования.
+\item
+  \textbf{Какие варианты допустимы?} Четыре очереди маршрута, булево решение о ручном review, четыре уровня приоритета, четыре безопасных действия.
+\item
+  \textbf{Какая цена ошибки?} Неправильный \texttt{route} стоит времени на перекладку. Ложный \texttt{needs\_human\_review\ =\ false} на потере/споре по доставке дороже ложного \texttt{true}. Неверный \texttt{request\_carrier\_trace} дешевле, чем неверный \texttt{open\_return}.
+\item
+  \textbf{Когда нельзя автоматизировать?} Споры о мошенничестве, повреждение дорогого груза, противоречивые статусы, отсутствие ключевых полей.
+\end{enumerate}
+
+Ответ на пятый вопрос даёт правило abstention: модель не обязана отвечать на каждый кейс. Она обязана быть честной там, где отвечает.
+
+\section{Формализация state и questions}
+
+State фиксируем схемой, не свободным текстом. Для production это JSON-объект; для быстрого пилота --- текст, собранный из тех же полей. Важно одно: одно и то же поле всегда означает одно и то же.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}shipment\PYGZus{}id\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}SHP\PYGZhy{}88231\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}carrier\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}NovaPost\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}status\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}delivered\PYGZus{}to\PYGZus{}wrong\PYGZus{}pickup\PYGZus{}point\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}sla\PYGZus{}hours\PYGZus{}left\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{6}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}customer\PYGZus{}tier\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}business\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}note\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Recipient says pickup point is closed and package is missing.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}previous\PYGZus{}exceptions\PYGZus{}30d\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which operations queue should handle this case first?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}carrier\PYGZus{}ops\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Carrier\PYGZhy{}side delivery problem or trace\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}warehouse\PYGZus{}ops\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Warehouse packing, inventory, or handoff problem\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}customer\PYGZus{}care\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Customer communication or address clarification\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}fraud\PYGZus{}review\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Possible abuse, conflicting evidence, or suspicious claim\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}needs\PYGZus{}human\PYGZus{}review\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Does this case need a human review before action?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}false\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}can follow standard action\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}true\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}needs human review\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}priority\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How urgent is the case?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}low\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}medium\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}high\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}critical\PYGZdq{}}\PYG{p}{]}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}safe\PYGZus{}auto\PYGZus{}action\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which standard action is safe to start now?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}none\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}No automatic action\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}request\PYGZus{}carrier\PYGZus{}trace\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Ask carrier to trace the shipment\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}notify\PYGZus{}customer\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Send a status/next\PYGZhy{}step notification\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}open\PYGZus{}return\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Open a return flow\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{safe\_auto\_action} специально содержит \texttt{none}. Без него модель будет выбирать действие даже тогда, когда безопасного действия нет. Это та же логика, что и с \texttt{none} в \texttt{noul}: вариант «ничего не делать» должен быть явным.
+
+\section{Мини-датасет}
+
+Нам нужно 2 400 размеченных кейсов. На практике это неделя работы разметчика с хорошей инструкцией, не квартал. Разбиение:
+
+\begin{longtable}[]{@{}rrl@{}}
+\toprule\noalign{}
+Часть & Кейсов & Роль \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+train & 1 680 & обучение \\
+calibration & 240 & подбор порогов \\
+development & 240 & выбор кандидата \\
+test & 240 & один финальный прогон \\
+\end{longtable}
+
+Сплиты делаются по \texttt{shipment\_id}/case-id, а не по строке: один и тот же кейс не должен попасть в train и test в разных формулировках. Правило то же, что в \texttt{kev.suite.split\_rows}: детерминированно, с фиксированным seed.
+
+Пример размеченной строки JSONL:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Shipment: SHP\PYGZhy{}90014\PYGZbs{}nCarrier: NovaPost\PYGZbs{}nStatus: delayed\PYGZus{}in\PYGZus{}transit\PYGZbs{}nSLA: 48h\PYGZbs{}nCustomer: regular\PYGZbs{}nNote: Tracking has not moved for 30 hours.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}options\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}carrier\PYGZus{}ops\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}warehouse\PYGZus{}ops\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}customer\PYGZus{}care\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}fraud\PYGZus{}review\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{              }\PYG{n+nt}{\PYGZdq{}needs\PYGZus{}human\PYGZus{}review\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{              }\PYG{n+nt}{\PYGZdq{}priority\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}options\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}low\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}medium\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}high\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}critical\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{              }\PYG{n+nt}{\PYGZdq{}safe\PYGZus{}auto\PYGZus{}action\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}options\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}none\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}request\PYGZus{}carrier\PYGZus{}trace\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}notify\PYGZus{}customer\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}open\PYGZus{}return\PYGZdq{}}\PYG{p}{]\PYGZcb{}\PYGZcb{},}
+\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}answers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}carrier\PYGZus{}ops\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}needs\PYGZus{}human\PYGZus{}review\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{false}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}priority\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}medium\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}safe\PYGZus{}auto\PYGZus{}action\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}request\PYGZus{}carrier\PYGZus{}trace\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}\PYGZus{}meta\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}id\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}log\PYGZhy{}90014\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}source\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}ops\PYGZus{}export\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}split\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}train\PYGZdq{}}\PYG{p}{\PYGZcb{}\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Сумма \texttt{p\_none}/\texttt{p\_none\_distract}/\texttt{p\_distract} в генерации/аугментации не должна превышать 1.0 --- это жёсткое правило \texttt{kev.data.build} (\texttt{tests/test\_unit.py::test\_build\_rejects\_invalid\_augmentation\_probabilities}). Для реальных кейсов чаще полезнее аугментировать осторожно и не раздувать synthetic там, где важны границы классов.
+
+\section{Baseline на правилах}
+
+До модели полезно сделать глупую базу. Она даёт нижнюю границу и показывает, где правил уже достаточно.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{baseline}\PYG{p}{(}\PYG{n}{state}\PYG{p}{:} \PYG{n+nb}{dict}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n+nb}{dict}\PYG{p}{:}
+    \PYG{n}{status} \PYG{o}{=} \PYG{n}{state}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{status}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+    \PYG{n}{note} \PYG{o}{=} \PYG{n}{state}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{note}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{lower}\PYG{p}{(}\PYG{p}{)}
+    \PYG{n}{route} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{customer\PYGZus{}care}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{if} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{damaged}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note} \PYG{o+ow}{or} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{warehouse}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note}\PYG{p}{:}
+        \PYG{n}{route} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{warehouse\PYGZus{}ops}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{if} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{fraud}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note} \PYG{o+ow}{or} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{chargeback}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note}\PYG{p}{:}
+        \PYG{n}{route} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{fraud\PYGZus{}review}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{if} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{delivered}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note} \PYG{o+ow}{or} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pickup}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note} \PYG{o+ow}{or} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{lost}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note} \PYG{o+ow}{or} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{transit}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{status}\PYG{p}{:}
+        \PYG{n}{route} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{carrier\PYGZus{}ops}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{n}{urgent} \PYG{o}{=} \PYG{n}{state}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{sla\PYGZus{}hours\PYGZus{}left}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{\PYGZlt{}}\PYG{o}{=} \PYG{l+m+mi}{6} \PYG{o+ow}{or} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{missing}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note}
+    \PYG{n}{review} \PYG{o}{=} \PYG{n}{route} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{fraud\PYGZus{}review}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{or} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{missing}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{note}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{route}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{needs\PYGZus{}human\PYGZus{}review}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{review}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{priority}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{critical}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{if} \PYG{n}{urgent} \PYG{k}{else} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{medium}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{safe\PYGZus{}auto\PYGZus{}action}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{none}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{if} \PYG{n}{review} \PYG{k}{else} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{request\PYGZus{}carrier\PYGZus{}trace}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+На наших иллюстративных 240 test-кейсах такой baseline даёт примерно 64\% route-accuracy, 71\% по \texttt{needs\_human\_review}, 0.58 macro-F1 по priority и много ложных авто-действий. Этого достаточно, чтобы не автоматизировать ничего, кроме самых простых кейсов.
+
+\section{Delta-обучение}
+
+Тонкая настройка стартует от существующего чекпоинта Kev. Зафиксируйте родителя: его ответы на development нужны для парного сравнения.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}init\PYGZus{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }logistics\PYGZhy{}train.jsonl\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }2e\PYGZhy{}5\PYG{+w}{ }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{4}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}lora\PYG{+w}{ }\PYG{l+m}{16}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}p\PYGZus{}none\PYGZus{}pair\PYG{+w}{ }\PYG{l+m}{0}.25\PYG{+w}{ }\PYGZhy{}\PYGZhy{}replay\PYG{+w}{ }\PYG{l+m}{2000}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}save\PYGZus{}every\PYGZus{}minutes\PYG{+w}{ }\PYG{l+m}{30}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/logistics\PYGZhy{}4b\PYGZhy{}delta
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{-\/-init\_from} берёт LoRA и head родителя и продолжает обучение на ваших данных. \texttt{-\/-p\_none\_pair} учит модель варианту «ни один не подходит» через парные примеры. \texttt{-\/-replay\ 2000} подмешивает записи из базового корпуса, чтобы модель не забыла общий домен. \texttt{-\/-save\_every\_minutes\ 30} пишет resume-точку.
+
+Почему не с нуля? Потому что у вас 2 400 кейсов, а не 2 400 000. Дельта-обучение переносит уже выученное представление языка и формат decision-запроса; вам остаётся доучить домен.
+
+\section{Таргеты и early stop}
+
+Смотрите на training loss, но не доверяйте ему решение. Loss падает и на шуме разметки. Нужны три внешних сигнала на development:
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Сигнал & Что считать & Порог \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Route accuracy & доля верных route & \textgreater{} 0.82 \\
+Review F1 & F1 по \texttt{needs\_human\_review\ =\ true} & \textgreater{} 0.80 \\
+ECE & expected calibration error & \textless{} 0.08 \\
+\end{longtable}
+
+Если после эпохи route accuracy выросла, а ECE ухудшилась с 0.06 до 0.12, чекпоинт не готов: он стал увереннее, но не честнее. В Kev после обучения калибровочная температура подбирается на development отдельно (\texttt{scripts/calibrate\_checkpoint.py}), но температуру нельзя компенсировать плохую разметку.
+
+\section{Evaluation}
+
+Сначала прогоним development для выбора порога, потом один раз test.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/logistics\PYGZhy{}4b\PYGZhy{}delta/checkpoint\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }logistics\PYGZhy{}dev.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/logistics\PYGZhy{}4b\PYGZhy{}delta/dev
+\end{Verbatim}
+\end{kevcodebox}
+
+Иллюстративный \texttt{report.json} (фрагмент):
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}examples\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{240}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{960}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}accuracy\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.854}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}exact\PYGZus{}match\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.683}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}selective\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}coverage\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+m+mf}{1.0}\PYG{p}{,}\PYG{+w}{ }\PYG{l+m+mf}{0.8}\PYG{p}{,}\PYG{+w}{ }\PYG{l+m+mf}{0.6}\PYG{p}{],}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}accuracy\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+m+mf}{0.854}\PYG{p}{,}\PYG{+w}{ }\PYG{l+m+mf}{0.913}\PYG{p}{,}\PYG{+w}{ }\PYG{l+m+mf}{0.951}\PYG{p}{],}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}aurc\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.071}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}calibration\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}ece\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.039}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}brier\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.118}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}nll\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.401}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}temperature\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{1.0}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{exact\_match\ =\ 0.683} означает: в 68\% кейсов все четыре ответа совпали с эталоном. Это строже, чем accuracy по отдельным вопросам. Для продакшена смотрите оба числа: exact match показывает «кейс решён целиком», accuracy --- где именно модель ошибается.
+
+По осям картина обычно неровная (пример):
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Вопрос
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Accuracy
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Комментарий
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+route & 0.86 & путает \texttt{carrier\_ops} и \texttt{warehouse\_ops} на повреждениях в пути \\
+needs\_human\_review & 0.90 & редко пропускает fraud/потерю \\
+priority & 0.81 & средние уровни шумные \\
+safe\_auto\_action & 0.84 & осторожна, часто выбирает \texttt{none} \\
+\end{longtable}
+
+Неровность полезна: она говорит, где нужен порог и где --- больше данных.
+
+\section{Сравнение с родителем}
+
+Кандидат нельзя принимать только потому, что «86\% выглядит неплохо». Его надо сравнить с родителем на тех же записях. \texttt{kev.compare} делает парный bootstrap по кластерам записей:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.compare\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}candidate\PYG{+w}{ }runs/logistics\PYGZhy{}4b\PYGZhy{}delta/dev\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}reference\PYG{+w}{ }runs/kev\PYGZhy{}4b/dev
+\end{Verbatim}
+\end{kevcodebox}
+
+Иллюстративный результат:
+
+\begin{longtable}[]{@{}lrrrr@{}}
+\toprule\noalign{}
+Метрика & Родитель & Кандидат & Дельта & 95\% CI \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+accuracy & 0.781 & 0.854 & +0.073 & {[}+0.041, +0.106{]} \\
+ECE & 0.062 & 0.039 & -0.023 & {[}-0.041, -0.008{]} \\
+AURC & 0.113 & 0.071 & -0.042 & {[}-0.061, -0.024{]} \\
+\end{longtable}
+
+CI по accuracy целиком выше нуля --- кандидат реально лучше родителя на этом workload. Если бы CI пересекал ноль, результат был бы «не доказано». Для маленьких пилотов это обычная ситуация: тогда нужен больший test или более узкий домен.
+
+\section{Threshold и policy}
+
+Модель возвращает ответ и confidence. Policy решает, что с ним делать. Простой вариант:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{apply\PYGZus{}policy}\PYG{p}{(}\PYG{n}{answer}\PYG{p}{:} \PYG{n+nb}{dict}\PYG{p}{,} \PYG{n}{confidence}\PYG{p}{:} \PYG{n+nb}{float}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n+nb}{dict}\PYG{p}{:}
+    \PYG{n}{action} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{auto}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{if} \PYG{n}{confidence} \PYG{o}{\PYGZlt{}} \PYG{l+m+mf}{0.85}\PYG{p}{:}
+        \PYG{n}{action} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{human}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{if} \PYG{n}{answer}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{needs\PYGZus{}human\PYGZus{}review}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{:}
+        \PYG{n}{action} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{human}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{if} \PYG{n}{answer}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{fraud\PYGZus{}review}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}
+        \PYG{n}{action} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{human}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{if} \PYG{n}{answer}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{safe\PYGZus{}auto\PYGZus{}action}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{open\PYGZus{}return}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{and} \PYG{n}{confidence} \PYG{o}{\PYGZlt{}} \PYG{l+m+mf}{0.95}\PYG{p}{:}
+        \PYG{n}{action} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{human}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{action}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{action}\PYG{p}{,} \PYG{o}{*}\PYG{o}{*}\PYG{n}{answer}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+На иллюстративной calibration-выборке порог 0.85 даёт 61\% автоматических кейсов при 2.1\% ошибок среди автоматических. Порог 0.92 даёт 44\% автоматизации и 0.8\% ошибок. Какой выбирать --- вопрос стоимости: час оператора против стоимости неверного авто-действия/эскалации.
+
+\texttt{needs\_human\_review} и \texttt{fraud\_review} здесь работают как жёсткие предохранители. Даже уверенный ответ не должен автоматически запускать опасное действие.
+
+\section{Деплой и мониторинг}
+
+Минимальный деплой --- FastAPI-эндпоинт из \texttt{kev.serve}:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/logistics\PYGZhy{}4b\PYGZhy{}delta/checkpoint\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Клиент отправляет тот же state/questions JSON, который использовался в обучении. В ответе --- выбранный вариант, вероятности и confidence. Поле \texttt{x-typesafe-request-id} в ответе сохраняйте в логах: оно связывает запрос с инцидентом.
+
+Мониторить нужно четыре вещи:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Доля auto/human.} Резкое падение auto часто значит drift во входных данных.
+\item
+  \textbf{Confidence по осям.} Если \texttt{route} стал менее уверенным после изменения шаблонов статусов, модель видит новый язык.
+\item
+  \textbf{Ручные override.} Оператор поменял решение --- это будущая обучающая запись.
+\item
+  \textbf{Ошибки по классам.} Одна редкая категория (\texttt{fraud\_review}) может деградировать незаметно для общей accuracy.
+\end{itemize}
+
+Логируйте сырой state, версию чекпоинта, ответ, confidence, решение policy и итог человека. Без этого нельзя будет честно собрать следующий датасет.
+
+\section{Что считать успехом}
+
+Успех --- не «модель отвечает». Успех --- измеримый сдвиг в процессе.
+
+\begin{longtable}[]{@{}lrr@{}}
+\toprule\noalign{}
+Метрика & До & После (пример) \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Среднее время на кейс & 7 мин & 2.5 мин \\
+Доля автоматических кейсов & 0\% & 61\% \\
+Ошибки среди автоматических & --- & 2.1\% \\
+Ошибки маршрута после человека & 9\% & 3\% \\
+\end{longtable}
+
+Если автоматизация выросла, но операторы стали чаще чинить неверные действия, модель не помогает. Считайте end-to-end стоимость, а не только accuracy.
+
+\section*{Что дальше}
+
+Этот же цикл повторяется для следующей задачи: новая формулировка, новый state, новый датасет, новый порог. Часть V покажет, как сделать похожий шаг не обучением с нуля и не delta от малого чекпоинта, а превращением готового decoder- или encoder-моделя в decision-голову.

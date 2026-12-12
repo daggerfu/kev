@@ -1,0 +1,400 @@
+Командная строка Kev --- это не один бинарник, а набор модулей \texttt{python\ -m\ kev.\textless{}module\textgreater{}}. Каждый модуль решает одну задачу: обучить чекпоинт, оценить его на suite, сравнить два прогона, поднять сервер или выполнить зарегистрированный research-раунд. Если вы забыли флаг, начинайте с \texttt{-\/-help}: реальные значения по умолчанию и допустимые choices живут в коде, а не в README.
+
+Все команды ниже запускаются из корня репозитория. Для большинства путей важна текущая рабочая директория: \texttt{evals/}, \texttt{runs/}, \texttt{experiments/} и относительные пути к JSON/JSONL разрешаются от неё. Команды, которым нужен HTTP-сервер или GPU, прямо об этом говорят; команды оценки и калибровки обычно работают и локально, если есть чекпоинт и данные.
+
+\section{Как читать справочник}
+
+Почти у всех CLI есть общий шаблон.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}help
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}help
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }\PYGZhy{}\PYGZhy{}help
+\end{Verbatim}
+\end{kevcodebox}
+
+Несколько правил экономят время:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{-\/-run} принимает локальный каталог прогона или Hub id. Для Hub можно закрепить ревизию как \texttt{org/name@tag} или \texttt{org/name@sha}; это использует \texttt{kev.checkpoint.resolve\_run}.
+\item
+  \texttt{-\/-suite} указывает на каталог замороженного suite с \texttt{manifest.json}. \texttt{-\/-data} указывает на ваш JSONL с размеченными запросами. У \texttt{kev.benchmark} нужно выбрать ровно одно из них.
+\item
+  \texttt{-\/-out} создаёт каталог с артефактами. Для \texttt{benchmark} и некоторых research-команд существующий каталог часто считается ошибкой: это защита от перезаписи evidence.
+\item
+  \texttt{-\/-device} обычно выбирается из \texttt{cpu}, \texttt{mps}, \texttt{cuda}; если флаг не передан, часть команд берёт \texttt{default\_device()} (\texttt{cuda} -\textgreater{} \texttt{mps} -\textgreater{} \texttt{cpu}).
+\item
+  Для тестовых partition нужен явный флаг \texttt{-\/-allow-test}. Это не косметика: test читается один раз по протоколу проекта.
+\end{itemize}
+
+\begin{kevcallout}{Ловушка}{trap}
+Не подменяйте \texttt{-\/-suite} каталогом с «похожими» JSONL. Замороженный suite --- это контракт: manifest, sha256, политика train/eval-only, контекст и разбиения. Если нужна своя размеченная выборка, используйте \texttt{-\/-data}.
+\end{kevcallout}
+
+\section{Обучение: \texttt{python\ -m\ kev.train}}
+
+\texttt{kev.train} обучает pointer head и либо LoRA-адаптер, либо весь text backbone (\texttt{-\/-full\_ft\ 1}). Источник данных выбирается одним из трёх способов: \texttt{-\/-suite} (его training partition), \texttt{-\/-data\ your.jsonl}, либо синтетическая сборка из public sources по \texttt{-\/-n\_per\_source}. Можно совместить \texttt{-\/-data} и \texttt{-\/-suite} с \texttt{-\/-replay\ N}, чтобы подмешать записи из suite в delta-fine-tune.
+
+Минимальные команды из \texttt{AGENTS.md}:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} sanity run, \PYGZti{}1 minute}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}n\PYGZus{}per\PYGZus{}source\PYG{+w}{ }\PYG{l+m}{40}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{4}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/smoke
+
+\PYG{c+c1}{\PYGZsh{} released 4B/9B recipe shape}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYG{+w}{ }\PYGZhy{}\PYGZhy{}base\PYGZus{}revision\PYG{+w}{ }\PYGZlt{}sha\PYGZgt{}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }5e\PYGZhy{}5\PYG{+w}{ }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{4}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}p\PYGZus{}none\PYGZus{}pair\PYG{+w}{ }\PYG{l+m}{0}.25\PYG{+w}{ }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/kev\PYGZhy{}4b
+
+\PYG{c+c1}{\PYGZsh{} delta fine\PYGZhy{}tune}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }train.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYG{+w}{ }\PYGZhy{}\PYGZhy{}init\PYGZus{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }2e\PYGZhy{}5\PYG{+w}{ }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/mine
+\end{Verbatim}
+\end{kevcodebox}
+
+\subsection*{Базовые флаги}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-base} & \texttt{Qwen/Qwen3-0.6B-Base} & Базовая модель Hugging Face. Для delta должна совпадать с чекпоинтом в \texttt{-\/-init\_from}. \\
+\texttt{-\/-base\_revision} & пусто & Полный commit SHA базы, если suite его не закрепляет. \\
+\texttt{-\/-suite} & нет & Каталог замороженного suite; train берёт его training partition. \\
+\texttt{-\/-data} & пусто & JSONL с размеченными запросами (альтернатива или дополнение к suite). \\
+\texttt{-\/-replay} & \texttt{0} & С \texttt{-\/-data} и \texttt{-\/-suite}: подмешать N записей из training partition suite. \\
+\texttt{-\/-out} & \texttt{runs/kev} & Каталог прогона. Существующий каталог нельзя перезаписывать без \texttt{-\/-resume\ 1}. \\
+\texttt{-\/-device} & auto & \texttt{cpu}, \texttt{mps} или \texttt{cuda}. \\
+\texttt{-\/-seed} & \texttt{0} & Seed для Python/torch/перемешивания. \\
+\texttt{-\/-n\_per\_source} & \texttt{1000} & Размер синтетической сборки, когда train строит public records на лету. \\
+\end{longtable}
+
+\subsection*{Оптимизация и форма батча}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-epochs} & \texttt{1} & Число эпох. \\
+\texttt{-\/-lr} & \texttt{2e-4} & Learning rate для LoRA/обучаемых параметров backbone. Для delta обычно меньше, например \texttt{2e-5}. \\
+\texttt{-\/-head\_lr} & \texttt{0.0} & Отдельный LR для pointer head; \texttt{0} означает «как \texttt{-\/-lr}». \\
+\texttt{-\/-weight\_decay} & \texttt{0.01} & Weight decay AdamW для LoRA и head. \\
+\texttt{-\/-batch} & \texttt{1} & Записей на micro-batch. При \texttt{-\/-length\_sort\ 1} это средний размер. \\
+\texttt{-\/-accum} & \texttt{8} & Micro-batches на optimizer step (на rank). \\
+\texttt{-\/-dtype} & \texttt{fp32} & \texttt{bf16} включает autocast forward на CUDA; требует \texttt{-\/-device\ cuda}. \\
+\texttt{-\/-weights\_dtype} & \texttt{fp32} & Тип замороженных/обучаемых весов backbone. Для full-weight нужен \texttt{bf16}. \\
+\texttt{-\/-checkpointing} & \texttt{0} & Gradient checkpointing (\texttt{0/1}). Экономит память, стоит временем. \\
+\texttt{-\/-max\_state} & значение \texttt{MAX\_STATE} & Лимит state-токенов на training record; допускается диапазон от \texttt{MAX\_STATE} до \texttt{MAX\_TRAIN\_STATE}. \\
+\end{longtable}
+
+\subsection*{Архитектура и режимы}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-lora} & \texttt{16} & Ранг LoRA. \\
+\texttt{-\/-lora\_targets} & \texttt{all} & \texttt{all}, \texttt{dense}, \texttt{attn}, \texttt{qv}; на гибридных базах \texttt{dense} исключает DeltaNet-проекции. \\
+\texttt{-\/-head\_dim} & \texttt{256} & Размер скрытого слоя pointer head. \\
+\texttt{-\/-option\_isolation} & \texttt{0} & Изолировать option spans как sub-branches (\texttt{0/1}). \\
+\texttt{-\/-special\_embeddings} & \texttt{0} & Обучать embeddings пяти delimiter-токенов (\texttt{0/1}). \\
+\texttt{-\/-init\_from} & пусто & Warm-start LoRA+head из run dir или Hub id. Для full-weight warm-start нужен full-weight checkpoint. \\
+\texttt{-\/-full\_ft} & \texttt{0} & Полное дообучение text backbone + head (\texttt{0/1}). \\
+\texttt{-\/-shared\_prefix} & auto & Для гибридных баз: считать state один раз и ветвить вопросы от него. По умолчанию включается для \texttt{-\/-full\_ft\ 1}. \\
+\texttt{-\/-length\_sort} & \texttt{0} & Балансировать micro-batches по padded length (\texttt{0/1}). \\
+\texttt{-\/-row\_budget} & \texttt{0} & Лимит padded row tokens на pass; \texttt{0} = весь micro-batch. \\
+\end{longtable}
+
+\subsection*{Потери, аугментации и mix}
+
+Потери: \texttt{-\/-perm\_kl}/\texttt{-\/-perm\_frac} добавляют KL между перестановками вариантов; \texttt{-\/-ord\_w} включает RPS для \texttt{score}; \texttt{-\/-anchor} и \texttt{-\/-anchor\_w} тянут распределение к frozen-base zero-shot targets; \texttt{-\/-label\_smoothing}, \texttt{-\/-brier\_w}, \texttt{-\/-focal\_gamma} --- взаимоисключающие модификаторы hard-label CE (одновременно можно выбрать не больше одного).
+
+Аугментации и состав данных: \texttt{-\/-p\_none}, \texttt{-\/-p\_none\_distract}, \texttt{-\/-p\_distract}, \texttt{-\/-p\_none\_pair}, \texttt{-\/-synthetic\_repeat}, \texttt{-\/-public\_frac}, \texttt{-\/-train\_sources}, \texttt{-\/-holdout}. Для \texttt{-\/-anchor\_sources} можно ограничить anchoring подмножеством trainable sources.
+
+\subsection*{Resume и длинные full-weight прогоны}
+
+Для full-weight запусков доступны \texttt{-\/-max\_steps}, \texttt{-\/-save\_every\_steps}, \texttt{-\/-save\_every\_minutes}, \texttt{-\/-resume\ 1}, \texttt{-\/-stop\_after\ N}. Resume-point пишется в \texttt{\textless{}out\textgreater{}/resume}; продолжение должно использовать те же аргументы и тот же world size. Под \texttt{torchrun} каждый rank использует свой CUDA-device; логи пишет rank 0.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+torchrun\PYG{+w}{ }\PYGZhy{}\PYGZhy{}standalone\PYG{+w}{ }\PYGZhy{}\PYGZhy{}nproc\PYGZus{}per\PYGZus{}node\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}full\PYGZus{}ft\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}weights\PYGZus{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}shared\PYGZus{}prefix\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}length\PYGZus{}sort\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}row\PYGZus{}budget\PYG{+w}{ }\PYG{l+m}{8192}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}save\PYGZus{}every\PYGZus{}minutes\PYG{+w}{ }\PYG{l+m}{60}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}resume\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/sft\PYGZhy{}27b
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{kevcallout}{Практика}{practice}
+Перед дорогим запуском прогоните маленький smoke на той же машине: \texttt{-\/-n\_per\_source\ 40\ -\/-accum\ 4\ -\/-out\ runs/smoke}. Он проверяет не качество, а то, что окружение, токенизатор, устройство и формат данных совместимы.
+\end{kevcallout}
+
+\section{Оценка: \texttt{python\ -m\ kev.benchmark}}
+
+\texttt{kev.benchmark} прогоняет predictor по frozen suite или вашему JSONL и пишет каталог с \texttt{predictions.jsonl}, \texttt{rows.json} и \texttt{report.json}. Для локального чекпоинта используется \texttt{-\/-run}; для любого System One endpoint --- \texttt{-\/-remote}.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/kev\PYGZhy{}4b/checkpoint\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v4/transfer\PYGZhy{}v4\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/kev\PYGZhy{}4b\PYGZhy{}transfer
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}split\PYG{+w}{ }development\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/kev\PYGZhy{}4b\PYGZhy{}dev
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}remote\PYG{+w}{ }http://127.0.0.1:8009\PYG{+w}{ }\PYGZhy{}\PYGZhy{}remote\PYGZhy{}model\PYG{+w}{ }kev\PYGZhy{}latest\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/remote\PYGZhy{}dev
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/mine\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }heldout.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/mine\PYGZhy{}eval
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-run} & нет & Локальный checkpoint dir или Hub id. \\
+\texttt{-\/-remote} & нет & Base URL System One-compatible endpoint. Ровно один из \texttt{-\/-run}/\texttt{-\/-remote}. \\
+\texttt{-\/-remote-model} & \texttt{kev-latest} & Имя модели в remote-запросе. \\
+\texttt{-\/-remote-concurrency} & \texttt{1} & Сколько remote-запросов держать в полёте; порядок строк сохраняется. \\
+\texttt{-\/-suite} & нет & Каталог frozen suite. \\
+\texttt{-\/-data} & нет & Ваш JSONL; альтернатива \texttt{-\/-suite}. \\
+\texttt{-\/-split} & \texttt{development} & Partition suite: \texttt{development}, \texttt{calibration}, \texttt{train}. \\
+\texttt{-\/-allow-test} & \texttt{false} & Единственный способ читать locked test partition. \\
+\texttt{-\/-date\_facts} & \texttt{false} & Применить \texttt{kev.api.with\_date\_facts} к каждому state перед scoring. \\
+\texttt{-\/-rotations} & \texttt{1} & Усреднить каждый choice по N циклическим перестановкам вариантов. \\
+\texttt{-\/-device} & auto & Устройство для локального predictor. \\
+\texttt{-\/-out} & обязателен & Каталог результатов; не должен существовать. \\
+\end{longtable}
+
+Remote-режим полезен для проверки совместимости endpoint, но помните про ограничения: NLL из вероятностей зависит от floor, а latency по сети нельзя сравнивать с локальной CPU/GPU latency. Для локального predictor \texttt{LoadOptions} читаются из \texttt{KEV\_*} env (см. главу 39).
+
+\section{Калибровка и сравнение}
+
+\texttt{kev.calibrate} не меняет чекпоинт. Он читает \texttt{rows.json} и строит отчёт о четырёх arms: \texttt{raw}, \texttt{shipped}, \texttt{workload} (in-sample fit) и \texttt{workload\_oof} (group-disjoint out-of-fold). Это ответ на вопрос «поможет ли своя температура на этом workload».
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.calibrate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}rows\PYG{+w}{ }runs/kev\PYGZhy{}9b\PYGZhy{}wanli\PYGZhy{}v1/rows.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/kev\PYGZhy{}9b\PYGZhy{}wanli\PYGZhy{}v1/calibration.json
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-rows} & обязателен & \texttt{rows.json} от \texttt{kev.benchmark}. \\
+\texttt{-\/-out} & рядом с rows & Путь к JSON-отчёту (\texttt{calibration.json} по умолчанию). \\
+\texttt{-\/-folds} & \texttt{5} & Число fold для OOF. \\
+\texttt{-\/-seed} & \texttt{0} & Seed разбиения. \\
+\texttt{-\/-samples} & \texttt{1000} & Число bootstrap samples для paired delta. \\
+\end{longtable}
+
+\texttt{kev.compare} сравнивает два каталога с \texttt{report.json}/\texttt{rows.json} на одном и том же suite. Он проверяет совпадение \texttt{suite\_sha256}, считает paired bootstrap для \texttt{nll/acc/brier}, печатает task-таблицу и сохраняет JSON с caveats.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.compare\PYG{+w}{ }\PYGZhy{}\PYGZhy{}candidate\PYG{+w}{ }runs/candidate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}reference\PYG{+w}{ }runs/baseline\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/compare.json
+\end{Verbatim}
+\end{kevcodebox}
+
+Аргументы минимальны: \texttt{-\/-candidate}, \texttt{-\/-reference}, \texttt{-\/-out}. Используйте его после того, как оба прогона уже посчитаны; команда не запускает benchmark сама.
+
+\section{Исследовательский контур: \texttt{kev.experiment}, \texttt{kev.rounds}, \texttt{kev.autoresearch}}
+
+Эти команды нужны не для обычного fine-tune пользователя, а для воспроизводимых research-раундов.
+
+\texttt{kev.experiment} запускает config-only study по JSON plan. План содержит 1..8 trial, каждый trial меняет только allowlisted параметры. Команда обучает, подгоняет температуру на calibration partition, оценивает development partition и пишет provenance/ledger.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.experiment\PYG{+w}{ }\PYGZhy{}\PYGZhy{}plan\PYG{+w}{ }experiments/foo.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/foo
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.experiment\PYG{+w}{ }\PYGZhy{}\PYGZhy{}aggregate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/foo
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.experiment\PYG{+w}{ }\PYGZhy{}\PYGZhy{}plan\PYG{+w}{ }experiments/foo.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/foo\PYG{+w}{ }\PYGZhy{}\PYGZhy{}resume
+\end{Verbatim}
+\end{kevcodebox}
+
+Полезные флаги: \texttt{-\/-plan}, \texttt{-\/-suite}, \texttt{-\/-out}, \texttt{-\/-device}, \texttt{-\/-aggregate}, \texttt{-\/-resume}, \texttt{-\/-wait-pid\ PID}, \texttt{-\/-transfer\ \textless{}suite\textgreater{}}, \texttt{-\/-existing\ trial=path} (для legacy checkpoint). Без \texttt{-\/-aggregate} нужны \texttt{-\/-plan} и \texttt{-\/-suite}.
+
+\texttt{kev.rounds} --- движок зарегистрированных раундов. Spec живёт в \texttt{experiments/rounds/r\textless{}N\textgreater{}.json} и коммитится до training/read.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }validate\PYG{+w}{ }experiments/rounds/r19.json
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }launch\PYG{+w}{ }experiments/rounds/r19.json
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }watch\PYG{+w}{ }experiments/rounds/r19.json
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }launch\PYGZhy{}reads\PYG{+w}{ }experiments/rounds/r19.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}arms\PYG{+w}{ }4b\PYGZhy{}control,9b\PYGZhy{}control
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }readout\PYG{+w}{ }experiments/rounds/r19.json
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }confirm\PYG{+w}{ }experiments/rounds/r19.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}stage\PYG{+w}{ }tests\PYG{+w}{ }\PYGZhy{}\PYGZhy{}arm\PYG{+w}{ }4b\PYGZhy{}control
+\end{Verbatim}
+\end{kevcodebox}
+
+Подкоманды: \texttt{validate}, \texttt{launch}, \texttt{watch}, \texttt{launch-reads}, \texttt{readout}, \texttt{confirm}. У \texttt{launch-reads} есть \texttt{-\/-arms}, \texttt{-\/-stage}, \texttt{-\/-arm}; у \texttt{confirm} обязательны \texttt{-\/-stage} и \texttt{-\/-arm}. Архивные раунды (\texttt{archive} в spec) можно валидировать, но нельзя запускать из checkout без их evidence.
+
+\texttt{kev.autoresearch} автоматизирует только безопасную часть: запуск зарегистрированных раундов до read-out под бюджетом. Он не делает confirm.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.autoresearch\PYG{+w}{ }session\PYG{+w}{ }experiments/rounds/r19.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}spend\PYGZhy{}start\PYG{+w}{ }\PYG{l+m}{1377}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}spend\PYGZhy{}cap\PYG{+w}{ }\PYG{l+m}{300}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.autoresearch\PYG{+w}{ }leaderboard
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.autoresearch\PYG{+w}{ }release\PYGZhy{}check\PYG{+w}{ }\PYGZhy{}\PYGZhy{}study\PYG{+w}{ }X
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.autoresearch\PYG{+w}{ }compare\PYG{+w}{ }\PYGZhy{}\PYGZhy{}studies\PYG{+w}{ }a,b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}reference\PYG{+w}{ }runs/\PYGZlt{}study\PYGZgt{}/\PYGZlt{}trial\PYGZgt{}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Сервинг и публикация}
+
+\texttt{kev.serve} поднимает FastAPI sidecar с одним загруженным чекпоинтом.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/mine\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+По умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-run} & \texttt{runs/kev} & Checkpoint dir или Hub id. Если локального пути нет, берётся \texttt{-\/-fallback}. \\
+\texttt{-\/-fallback} & \texttt{runs/smoke} & Локальный fallback, когда \texttt{-\/-run} не найден как каталог. \\
+\texttt{-\/-port} & \texttt{8008} & Порт HTTP-сервера. \\
+\end{longtable}
+
+Маршруты: \texttt{POST\ /v1/systemone}, \texttt{POST\ /v1/systemone/permute}, \texttt{POST\ /v1/systemone/separate}, \texttt{GET\ /v1/models}. Сервер биндится на \texttt{127.0.0.1}. Auth, prefix cache, CUDA graphs, fused kernels и точность настраиваются через \texttt{KEV\_*} env (глава 39).
+
+\texttt{kev.publish} загружает run в Hugging Face Hub. Перед публикацией нужен \texttt{hf\ auth\ login}; без явной просьбы владельца репозитория публиковать ничего нельзя.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.publish\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}repo\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}card\PYG{+w}{ }docs/model\PYGZhy{}cards/kev\PYGZhy{}4b.md
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.publish\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/candidate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}repo\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}card\PYG{+w}{ }docs/model\PYGZhy{}cards/kev\PYGZhy{}4b.md\PYG{+w}{ }\PYGZhy{}\PYGZhy{}revision\PYG{+w}{ }candidate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}tag\PYG{+w}{ }r19\PYGZhy{}candidate
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-run} & Каталог run/checkpoint для загрузки. \\
+\texttt{-\/-repo} & Hub repo, например \texttt{jaredpalmer/kev-4b}. \\
+\texttt{-\/-card} & Markdown model card, который станет \texttt{README.md}. \\
+\texttt{-\/-message} & Commit message; по умолчанию генерируется из run/base/метрик. \\
+\texttt{-\/-private} & Создать/использовать private repo. \\
+\texttt{-\/-tag} & Создать tag на загруженном коммите. \\
+\texttt{-\/-revision} & Загрузить в branch/revision вместо main. \\
+\end{longtable}
+
+\texttt{publish} сам решает, что считать весами: для LoRA-checkpoint грузятся adapter-файлы, для full-weight --- \texttt{config.json}, index и safetensors shards.
+
+\section{Справочные и устаревшие команды}
+
+\texttt{kev.jev} --- внешняя reference-оценка Jev через Vercel AI Gateway. Ей нужен \texttt{AI\_GATEWAY\_API\_KEY} или явный \texttt{-\/-provision-scope}. Ограничения по умолчанию консервативны: \texttt{-\/-budget\ 0.1}, \texttt{-\/-max-calls\ 700}; код допускает budget до 5 и до 5000 calls, но поднимать их нужно осознанно.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nv}{AI\PYGZus{}GATEWAY\PYGZus{}API\PYGZus{}KEY}\PYG{o}{=}...\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.jev\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/jev\PYGZhy{}dev
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{kev.evaluate} --- legacy-прототип. Он полезен только для исторических smoke/baseline сценариев; для релизов и честных сравнений используйте \texttt{kev.benchmark}.
+
+В \texttt{scripts/} есть отдельные утилиты (\texttt{calibrate\_checkpoint.py}, \texttt{serving\_bench.py}, \texttt{mlx\_parity.py}, builders suite, plots). У них нет единого CLI-контракта уровня \texttt{kev.*}; перед запуском смотрите docstring и \texttt{-\/-help} конкретного скрипта.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Запустите \texttt{uv\ run\ python\ -m\ kev.train\ -\/-help} и найдите три флага, которые нельзя комбинировать с \texttt{-\/-row\_budget}. Сверьте ответ с \texttt{kev/train.py}.
+\item
+  Поднимите локальный сервер на порту 8009 и выполните \texttt{uv\ run\ python\ -m\ kev.benchmark\ -\/-remote\ http://127.0.0.1:8009\ -\/-suite\ \textless{}small-suite\textgreater{}\ -\/-out\ runs/remote-smoke}. Какие поля в \texttt{report.json} отличаются от локального прогона?
+\item
+  Возьмите любой \texttt{rows.json} и запустите \texttt{kev.calibrate} дважды: с \texttt{-\/-folds\ 5} и \texttt{-\/-folds\ 10}. Изменились ли \texttt{workload\_temperature} и \texttt{workload\_oof}?
+\item
+  Сравните два каталога через \texttt{kev.compare}. Найдите в JSON caveat про floor для NLL и объясните, когда он важен.
+\item
+  Выполните \texttt{uv\ run\ python\ -m\ kev.rounds\ validate\ experiments/rounds/r19.json}. Какие проверки проходят до попытки чтения строк?
+\item
+  Для своего датасета составьте команду \texttt{kev.train} с \texttt{-\/-data}, \texttt{-\/-init\_from} и \texttt{-\/-replay}. Объясните, зачем нужен replay в delta fine-tune.
+\item
+  Запустите \texttt{kev.benchmark} с \texttt{-\/-rotations\ 6} на маленьком choice-наборе. Посмотрите, появился ли блок permutation/rotation-эффекта в отчёте и как он интерпретируется.
+\end{enumerate}

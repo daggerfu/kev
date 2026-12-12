@@ -1,0 +1,234 @@
+Эта глава разбирает, как Laya реализована в коде (\texttt{nandhakishorm/laya}, ревизия \texttt{a3f64e7}, clone \texttt{/tmp/laya}). Фокус --- на том, что делает Laya decision-моделью: как рендерятся варианты, как строится последовательность, как читаются marker-логиты и как fast path ускоряет инференс.
+
+\section{Карта кода}
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+laya/
+  common.py      \PYGZsh{} render\PYGZus{}options, build\PYGZus{}sequence, build\PYGZus{}head, DecisionModel, calibration helpers
+  fast.py        \PYGZsh{} быстрый/компилированный путь инференса, marker gather, batched scoring
+  agent.py       \PYGZsh{} агентный слой поверх decision API
+  backends/      \PYGZsh{} backend adapters
+  integrations/  \PYGZsh{} интеграции (MCP и др.)
+\end{Verbatim}
+\end{kevcodebox}
+
+Для понимания архитектуры достаточно \texttt{common.py} + \texttt{fast.py}.
+
+\section{\texttt{render\_options()}: варианты становятся текстом}
+
+В \texttt{laya/common.py} варианты нормализуются в список строк в порядке labels.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} /tmp/laya/laya/common.py (фрагмент, с комментариями)}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{render\PYGZus{}options}\PYG{p}{(}\PYG{n}{q}\PYG{p}{:} \PYG{n}{Dict}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{List}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{]}\PYG{p}{:}
+\PYG{+w}{    }\PYG{l+s+sd}{\PYGZdq{}\PYGZdq{}\PYGZdq{}Render option texts in label\PYGZhy{}index order. Noul semantic order is always [false, true].\PYGZdq{}\PYGZdq{}\PYGZdq{}}
+    \PYG{n}{t}\PYG{p}{,} \PYG{n}{crit} \PYG{o}{=} \PYG{n}{q}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{t}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{q}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{crit}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{c+c1}{\PYGZsh{} labels можно кастомизовать только для noul.}
+    \PYG{k}{if} \PYG{n}{t} \PYG{o}{!=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{and} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{labels}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n}{q}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{labels is only supported for noul questions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{k}{if} \PYG{n}{t} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}
+        \PYG{c+c1}{\PYGZsh{} None/\PYGZdq{}\PYGZdq{} = нет описания; 0/False — валидные значения критерия.}
+        \PYG{c+c1}{\PYGZsh{} label всегда приводится к str, чтобы дальше не ломать .replace() в build\PYGZus{}sequence.}
+        \PYG{k}{return} \PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{(}\PYG{n}{k}\PYG{p}{)} \PYG{k}{if} \PYG{n}{v} \PYG{o+ow}{is} \PYG{k+kc}{None} \PYG{o+ow}{or} \PYG{n}{v} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{else} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZpc{}s}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZpc{}s}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{\PYGZpc{}} \PYG{p}{(}\PYG{n}{k}\PYG{p}{,} \PYG{n}{render\PYGZus{}criterion}\PYG{p}{(}\PYG{n}{v}\PYG{p}{)}\PYG{p}{)}
+                \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{n}{v} \PYG{o+ow}{in} \PYG{n}{crit}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{]}
+
+    \PYG{k}{if} \PYG{n}{t} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{score}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}
+        \PYG{c+c1}{\PYGZsh{} score оставляет канонический порядок уровней.}
+        \PYG{k}{return} \PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{level }\PYG{l+s+si}{\PYGZpc{}d}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZpc{}s}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{\PYGZpc{}} \PYG{p}{(}\PYG{n}{i}\PYG{p}{,} \PYG{n}{render\PYGZus{}criterion}\PYG{p}{(}\PYG{n}{c}\PYG{p}{)}\PYG{p}{)} \PYG{k}{for} \PYG{n}{i}\PYG{p}{,} \PYG{n}{c} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{crit}\PYG{p}{)}\PYG{p}{]}
+
+    \PYG{c+c1}{\PYGZsh{} noul: всегда семантический порядок [false, true].}
+    \PYG{n}{crit} \PYG{o}{=} \PYG{n}{crit} \PYG{o+ow}{or} \PYG{p}{\PYGZob{}}\PYG{p}{\PYGZcb{}}
+    \PYG{n}{false\PYGZus{}label}\PYG{p}{,} \PYG{n}{true\PYGZus{}label} \PYG{o}{=} \PYG{n}{\PYGZus{}resolve\PYGZus{}noul\PYGZus{}labels}\PYG{p}{(}\PYG{n}{q}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{labels}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}
+    \PYG{n}{false\PYGZus{}crit}\PYG{p}{,} \PYG{n}{true\PYGZus{}crit} \PYG{o}{=} \PYG{n}{crit}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{false}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{,} \PYG{n}{crit}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{true}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{k}{return} \PYG{p}{[}
+        \PYG{n}{false\PYGZus{}label} \PYG{o}{+} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{: }\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{+} \PYG{p}{(}\PYG{n}{render\PYGZus{}criterion}\PYG{p}{(}\PYG{n}{false\PYGZus{}crit}\PYG{p}{)} \PYG{k}{if} \PYG{n}{false\PYGZus{}crit} \PYG{o+ow}{not} \PYG{o+ow}{in} \PYG{p}{(}\PYG{k+kc}{None}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{else} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{no, the statement does not hold}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{,}
+        \PYG{n}{true\PYGZus{}label} \PYG{o}{+} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{: }\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{+} \PYG{p}{(}\PYG{n}{render\PYGZus{}criterion}\PYG{p}{(}\PYG{n}{true\PYGZus{}crit}\PYG{p}{)} \PYG{k}{if} \PYG{n}{true\PYGZus{}crit} \PYG{o+ow}{not} \PYG{o+ow}{in} \PYG{p}{(}\PYG{k+kc}{None}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{else} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{yes, the statement holds}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{,}
+    \PYG{p}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+Почему это важно:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{choice}/\texttt{score}/\texttt{noul} имеют разные семантики;
+\item
+  порядок \texttt{noul} фиксирован как \texttt{{[}false,\ true{]}};
+\item
+  функция защищает от странных типов (\texttt{int} labels, structured criteria).
+\end{itemize}
+
+\section{\texttt{build\_sequence()} и \texttt{build\_head()}: где появляется \texttt{{[}MASK{]}}}
+
+\texttt{build\_head()} собирает «вопросную» часть, \texttt{build\_sequence()} добавляет state.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} Смысловой фрагмент (по common.py)}
+\PYG{c+c1}{\PYGZsh{} head: [CLS] \PYGZlt{}type\PYGZgt{} question: ... [SEP] [MASK] opt1 [MASK] opt2 ... [SEP]}
+\PYG{c+c1}{\PYGZsh{} seq:  head + state\PYGZus{}tokens + [SEP]}
+
+\PYG{n}{ids}\PYG{p}{,} \PYG{n}{markers}\PYG{p}{,} \PYG{n}{stats} \PYG{o}{=} \PYG{n}{build\PYGZus{}head}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{q}\PYG{p}{,} \PYG{n}{head\PYGZus{}max\PYGZus{}len}\PYG{p}{,} \PYG{n}{option\PYGZus{}order}\PYG{o}{=}\PYG{n}{option\PYGZus{}order}\PYG{p}{)}
+\PYG{n}{head\PYGZus{}len} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}
+\PYG{n}{room} \PYG{o}{=} \PYG{n+nb}{max}\PYG{p}{(}\PYG{l+m+mi}{0}\PYG{p}{,} \PYG{n}{max\PYGZus{}len} \PYG{o}{\PYGZhy{}} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} сколько токенов осталось под state}
+\PYG{c+c1}{\PYGZsh{} state обрезается по оставшемуся бюджету (слева или справа)}
+\PYG{n}{ids} \PYG{o}{=} \PYG{n}{ids} \PYG{o}{+} \PYG{n}{st} \PYG{o}{+} \PYG{p}{[}\PYG{n}{tok}\PYG{o}{.}\PYG{n}{sep\PYGZus{}token\PYGZus{}id}\PYG{p}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{markers} --- индексы \texttt{{[}MASK{]}} токенов, по одному на option. Именно они потом используются как точки чтения logits.
+
+Важно и то, что \texttt{build\_sequence()} возвращает статистику truncation: можно узнать, сколько state токенов было отброшено. Это полезно для дебага «модель не увидела конец документа».
+
+\section{\texttt{DecisionModel.forward()}: от hidden states к logits}
+
+В \texttt{common.py} (упрощённо) forward делает следующее:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} Упрощённый путь DecisionModel.forward (common.py)}
+\PYG{n}{outputs} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{encoder}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{o}{=}\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,} \PYG{n}{attention\PYGZus{}mask}\PYG{o}{=}\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{)}
+\PYG{n}{hidden} \PYG{o}{=} \PYG{n}{outputs}\PYG{o}{.}\PYG{n}{last\PYGZus{}hidden\PYGZus{}state}          \PYG{c+c1}{\PYGZsh{} [B, L, H]}
+
+\PYG{c+c1}{\PYGZsh{} Берём hidden state в позициях [MASK] маркеров для каждого option.}
+\PYG{n}{marker\PYGZus{}h} \PYG{o}{=} \PYG{n}{hidden}\PYG{o}{.}\PYG{n}{gather}\PYG{p}{(}\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{)}                \PYG{c+c1}{\PYGZsh{} [B, Q*O, H] или аналогичный layout}
+
+\PYG{c+c1}{\PYGZsh{} Scorer превращает marker representation в логит варианта.}
+\PYG{n}{logits} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{scorer}\PYG{p}{(}\PYG{n}{marker\PYGZus{}h}\PYG{p}{)}\PYG{o}{.}\PYG{n}{squeeze}\PYG{p}{(}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{)}   \PYG{c+c1}{\PYGZsh{} [B, Q, O] / [N\PYGZus{}options]}
+
+\PYG{c+c1}{\PYGZsh{} Отдельная head может давать act/confidence сигнал.}
+\PYG{n}{act} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{act\PYGZus{}head}\PYG{p}{(}\PYG{n}{pooled\PYGZus{}or\PYGZus{}marker\PYGZus{}rep}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Главная идея: ответ --- это score option markers, а не генерация текста.
+
+\section{Fast path (\texttt{fast.py})}
+
+\texttt{fast.py} содержит более быстрый путь исполнения для инференса. Типичные задачи fast path:
+
+\begin{itemize}
+\tightlist
+\item
+  переиспользовать подготовленные token/layout структуры;
+\item
+  минимизировать Python overhead;
+\item
+  батчить запросы;
+\item
+  быстро собирать marker logits.
+\end{itemize}
+
+Концептуально:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+build\PYGZus{}sequence/build\PYGZus{}head
+      |
+      v
+fast batch tensors (ids, attn, marker positions/layout)
+      |
+      v
+encoder forward (compiled/optimized path where available)
+      |
+      v
+gather marker hidden states \PYGZhy{}\PYGZgt{} scorer \PYGZhy{}\PYGZgt{} logits
+\end{Verbatim}
+\end{kevcodebox}
+
+Это не меняет математику решения, но меняет latency/throughput.
+
+\section{Как читать кодовую базу Laya}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Путь
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что смотреть
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{laya/common.py} & Контракт типов, render/build sequence, model heads \\
+\texttt{laya/fast.py} & Инференс-производительность, batching, marker gather \\
+\texttt{laya/agent.py} & Как decision model используется как компонент агента \\
+\texttt{laya/backends/} & Подключение разных runtime/backend \\
+\texttt{laya/integrations/} & MCP/внешние интеграции \\
+\end{longtable}
+
+Если цель --- понять «почему это decision model», начните с \texttt{common.py}. Если цель --- «почему это быстро/как деплоить», потом \texttt{fast.py} и backends.
+
+\section{Сравнение с Kev по механике}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Механика
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Laya
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Kev
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Где лежит контекст & Один encoder input (question+options+state) & Prefix state + question branches \\
+Как выбирается ответ & Score marker tokens (\texttt{{[}MASK{]}}) & Score option boundary tokens относительно \texttt{\textless{}decide\textgreater{}} \\
+Изоляция вопросов & Обычно отдельные задачи/последовательности & Внутри одного request через mask/rows \\
+Тип backbone & Encoder, bidirectional & Decoder LM, causal + block-causal control \\
+Сложность multi-question & Проще решать отдельными вызовами & Встроена в контракт/маску \\
+Fast path & \texttt{laya/fast.py} & \texttt{serve.py}, CUDA graphs, MLX path, batching \\
+\end{longtable}
+
+\section{Практический вывод}
+
+Laya полезно изучать рядом с Kev, потому что она показывает другой минимальный дизайн decision-модели:
+
+\begin{itemize}
+\tightlist
+\item
+  не нужен causal generation;
+\item
+  не нужен pointer-over-decoder в Kev-форме;
+\item
+  достаточно encoder + markers + scorer.
+\end{itemize}
+
+Но когда нужен строгий multi-question контракт в одном запросе и decoder-backbone совместимость, Kev-архитектура естественнее.
+
+\section*{Источник}
+
+\begin{itemize}
+\tightlist
+\item
+  Репозиторий: \texttt{https://github.com/nandhakishorm/laya}
+\item
+  Ревизия: \texttt{a3f64e7} (локальный clone: \texttt{/tmp/laya})
+\item
+  Файлы: \texttt{laya/common.py}, \texttt{laya/fast.py}, \texttt{README.md}
+\end{itemize}
+
+\section*{Источники}
+
+\begin{itemize}
+\tightlist
+\item
+  Laya repository: https://github.com/nandhakishorm/laya
+\item
+  Разобранная ревизия: \texttt{a3f64e7} (локальный clone \texttt{/tmp/laya})
+\item
+  Локальные файлы: \texttt{laya/common.py}, \texttt{laya/fast.py}, \texttt{laya/agent.py}, \texttt{README.md}
+\end{itemize}

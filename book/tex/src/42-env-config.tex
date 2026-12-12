@@ -1,0 +1,362 @@
+Есть два способа получить разные ответы от одного и того же чекпоинта: передать другие данные и передать другие настройки загрузки. Первое ожидаемо, второе --- источник тихих расхождений. Один и тот же \texttt{kev-4b} в fp32 на CPU, в bf16 на CUDA с CUDA graphs и в MLX на Apple Silicon --- это три разных численных пути с немного разными вероятностями. Если вы сравниваете модель с отчётом из репозитория, вы обязаны знать, на каком пути стоит каждая сторона.
+
+Конфигурация в Kev устроена просто: \texttt{LoadOptions} --- один dataclass с восемью полями, а \texttt{KEV\_*} переменные окружения --- его CLI-проекция (\texttt{LoadOptions.from\_env}). Поверх этого есть переменные сервера, Modal и клиентов. В этой главе --- таблица всех переменных, которые реально читаются кодом, порядок приоритета, лимиты контекста и места, где настройка меняет не только скорость, но и ответ.
+
+\section{Один dataclass на все бэкенды}
+
+\texttt{kev/checkpoint.py} определяет \texttt{LoadOptions}. Это frozen dataclass, то есть после создания его нельзя изменить; сервер делает \texttt{replace(opts,\ ...)}, а не мутирует. Поля и значения по умолчанию:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nd}{@dataclass}\PYG{p}{(}\PYG{n}{frozen}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{)}
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{LoadOptions}\PYG{p}{:}
+    \PYG{n}{dtype}\PYG{p}{:} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{dtype} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}      \PYG{c+c1}{\PYGZsh{} None = fp32, точный путь отчётов}
+    \PYG{n}{merge}\PYG{p}{:} \PYG{n+nb}{bool} \PYG{o}{=} \PYG{k+kc}{True}                    \PYG{c+c1}{\PYGZsh{} свернуть LoRA в веса базы}
+    \PYG{n}{attn}\PYG{p}{:} \PYG{n+nb}{str} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}               \PYG{c+c1}{\PYGZsh{} None = дефолт модели (SDPA на CUDA, eager иначе)}
+    \PYG{n}{lora\PYGZus{}scale}\PYG{p}{:} \PYG{n+nb}{float} \PYG{o}{=} \PYG{l+m+mf}{1.0}               \PYG{c+c1}{\PYGZsh{} интерполяция база(0) \PYGZlt{}\PYGZhy{}\PYGZgt{} fine\PYGZhy{}tune(1)}
+    \PYG{n}{temperature}\PYG{p}{:} \PYG{n+nb}{float} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}      \PYG{c+c1}{\PYGZsh{} None = температура чекпоинта; 1.0 = сырые логиты}
+    \PYG{n}{backend}\PYG{p}{:} \PYG{n+nb}{str} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}            \PYG{c+c1}{\PYGZsh{} None = torch; \PYGZdq{}mlx\PYGZdq{}, \PYGZdq{}auto\PYGZdq{}}
+    \PYG{n}{cuda\PYGZus{}graphs}\PYG{p}{:} \PYG{n+nb}{bool} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}       \PYG{c+c1}{\PYGZsh{} None = выключено}
+    \PYG{n}{fused}\PYG{p}{:} \PYG{n+nb}{bool} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}             \PYG{c+c1}{\PYGZsh{} None = выключено}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ключевая идея: \textbf{умолчания \texttt{LoadOptions} --- это точный путь всех опубликованных чисел}. Если вы вызываете библиотеку и не передаёте \texttt{LoadOptions}, вы получаете fp32, merged LoRA, torch, без fused и без CUDA graphs. Именно так считались отчёты. Сервер (\texttt{kev.serve}) намеренно отступает от этих умолчаний: на CUDA и MPS он включает bf16, а на CUDA ещё и CUDA graphs с fused-ядрами. Это различие записано в docstring \texttt{LoadOptions.dtype} и в \texttt{serve.py}:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{if} \PYG{n}{dev} \PYG{o}{!=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cpu}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{and} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{dtype} \PYG{o+ow}{is} \PYG{k+kc}{None}\PYG{p}{:} \PYG{n}{opts} \PYG{o}{=} \PYG{n}{replace}\PYG{p}{(}\PYG{n}{opts}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{bfloat16}\PYG{p}{)}
+\PYG{k}{if} \PYG{n}{dev} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{and} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{cuda\PYGZus{}graphs} \PYG{o+ow}{is} \PYG{k+kc}{None}\PYG{p}{:} \PYG{n}{opts} \PYG{o}{=} \PYG{n}{replace}\PYG{p}{(}\PYG{n}{opts}\PYG{p}{,} \PYG{n}{cuda\PYGZus{}graphs}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{)}
+\PYG{k}{if} \PYG{n}{dev} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{and} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{fused} \PYG{o+ow}{is} \PYG{k+kc}{None}\PYG{p}{:} \PYG{n}{opts} \PYG{o}{=} \PYG{n}{replace}\PYG{p}{(}\PYG{n}{opts}\PYG{p}{,} \PYG{n}{fused}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{)}
+\PYG{k}{if} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{backend} \PYG{o+ow}{is} \PYG{k+kc}{None}\PYG{p}{:} \PYG{n}{opts} \PYG{o}{=} \PYG{n}{replace}\PYG{p}{(}\PYG{n}{opts}\PYG{p}{,} \PYG{n}{backend}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{auto}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Отсюда практическое правило: \textbf{библиотечный вызов и сервер --- не одно и то же}. Если вам нужен паритет с отчётом, передайте \texttt{LoadOptions()} явно или выставьте \texttt{KEV\_DTYPE=fp32} серверу.
+
+\section{\texttt{KEV\_*} для загрузки чекпоинта}
+
+\texttt{LoadOptions.from\_env} читает ровно восемь переменных. Таблица ниже --- единственный источник истины; всё остальное в окружении на загрузку не влияет.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Переменная
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значения
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Действие
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+По умолчанию
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{KEV\_DTYPE} & \texttt{bf16}, \texttt{fp16}, \texttt{fp32} & Тип весов и активаций при загрузке. \texttt{fp32} --- точный путь. & не задана → \texttt{None} (fp32) \\
+\texttt{KEV\_MERGE} & \texttt{0} / \texttt{1} & \texttt{0} оставляет LoRA несвёрнутой (только torch). & \texttt{1} (merge) \\
+\texttt{KEV\_ATTN} & \texttt{sdpa}, \texttt{eager} & Attention backend. \texttt{None} --- дефолт модели. & не задана → дефолт \\
+\texttt{KEV\_LORA\_SCALE} & число & WiSE-FT-интерполяция: 0 --- база, 1 --- дообученные веса. & \texttt{1.0} \\
+\texttt{KEV\_TEMPERATURE} & число & \texttt{1.0} --- сырые логиты; иначе переопределяет температуру чекпоинта. & не задана → T из \texttt{head.pt} \\
+\texttt{KEV\_BACKEND} & \texttt{torch}, \texttt{mlx}, \texttt{auto} & Бэкенд исполнения. \texttt{auto} --- MLX на MPS для гибридных баз при установленном mlx-lm. & \texttt{None} (torch) \\
+\texttt{KEV\_CUDA\_GRAPHS} & \texttt{0} / \texttt{1} & Включает/выключает CUDA-graph replay. & не задана → выключено \\
+\texttt{KEV\_FUSED} & \texttt{0} / \texttt{1} & Включает/выключает fused Triton-ядра Qwen3.5. & не задана → выключено \\
+\end{longtable}
+
+Важно, что \texttt{from\_env} различает «не задано» и «задано значение, равное умолчанию». Для \texttt{KEV\_DTYPE=fp32} он вернёт именно \texttt{torch.float32}, а не \texttt{None}, чтобы сервер мог отличить явный запрос точного пути от собственного умолчания bf16. Для \texttt{KEV\_BACKEND=torch} --- строку \texttt{"torch"}, а не \texttt{None}. Это тонкость, от которой зависит, включит ли \texttt{kev.serve} свои ускорения.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} точный путь: как в опубликованных отчётах}
+\PYG{n+nv}{KEV\PYGZus{}DTYPE}\PYG{o}{=}fp32\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v4/transfer\PYGZhy{}v4\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/exact\PYGZhy{}fp32
+
+\PYG{c+c1}{\PYGZsh{} быстрый сервер: bf16 + graphs + fused (это и есть дефолт на CUDA)}
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{kevcallout}{Ловушка}{trap}
+Окружение --- процесс-глобальное. \texttt{KEV\_TEMPERATURE=1.0}, выставленная в shell, изменит каждый последующий \texttt{kev.benchmark} и \texttt{kev.serve} в этом процессе, включая температуры, которые вы считали «shipped». Для воспроизводимого эксперимента задавайте переменные одной командой, а не \texttt{export} в общем shell. И помните: \texttt{KEV\_TEMPERATURE=1.0} --- это не «честные вероятности», а именно сырые логиты без калибровки.
+\end{kevcallout}
+
+\section{\texttt{KEV\_*} сервера}
+
+\texttt{kev/serve.py} читает четыре переменные на уровне модуля и ещё несколько через \texttt{LoadOptions}. Сетевые и кэшевые настройки не входят в \texttt{LoadOptions}, потому что относятся к обслуживанию, а не к модели.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Переменная
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значения
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Действие
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+По умолчанию
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{KEV\_API\_KEY} & строка & Bearer-аутентификация. Не задана --- сервер открыт. & не задана \\
+\texttt{KEV\_PREFIX\_CACHE} & целое ≥ 0 & Сколько состояний (KV + hidden) держать в prefix-кэше; \texttt{0} отключает. & \texttt{4} \\
+\texttt{KEV\_PREFIX\_MIN\_TOKENS} & целое & Состояния короче этого не кэшируются. & \texttt{prefix\_min\_tokens} модели: \texttt{0} для гибридных/MLX, \texttt{384} для attention-only torch \\
+\texttt{KEV\_DATE\_FACTS} & \texttt{0} / \texttt{1} & Включает предобработку дат (\texttt{api.with\_date\_facts}). & \texttt{0} \\
+\end{longtable}
+
+\texttt{KEV\_PREFIX\_MIN\_TOKENS} --- самая неочевидная. У гибридной базы (Qwen3.5) промах кэша означает, что состояние пересчитывается заново для каждого вопроса, поэтому кэшировать выгодно всегда, и порог равен нулю. У attention-only модели на MPS короткая ветка без состояния не быстрее одного packed-прохода, поэтому порог 384 токена. Если выставить его вручную меньше, сервер начнёт кэшировать состояния, на которых экономии нет; если больше --- потеряете попадания.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} 8 состояний в кэше, не кэшировать состояния короче 128 токенов}
+\PYG{n+nv}{KEV\PYGZus{}PREFIX\PYGZus{}CACHE}\PYG{o}{=}\PYG{l+m}{8}\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}PREFIX\PYGZus{}MIN\PYGZus{}TOKENS}\PYG{o}{=}\PYG{l+m}{128}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+
+\PYG{c+c1}{\PYGZsh{} закрытый сервер: без ключа каждый запрос получит 401}
+\PYG{n+nv}{KEV\PYGZus{}API\PYGZus{}KEY}\PYG{o}{=}\PYG{k}{\PYGZdl{}(}openssl\PYG{+w}{ }rand\PYG{+w}{ }\PYGZhy{}hex\PYG{+w}{ }\PYG{l+m}{24}\PYG{k}{)}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Маршруты и их поведение описаны в главе 13; здесь важно только, что \texttt{KEV\_API\_KEY} проверяется единообразно для \texttt{/v1/systemone}, \texttt{/permute}, \texttt{/separate} и \texttt{/v1/models}, а заголовок \texttt{x-typesafe-request-id} возвращается всегда.
+
+\section{Лимиты контекста}
+
+Лимиты --- это не переменные окружения, а константы \texttt{kev/model.py}, которые попадают в манифест suite и в admission. Их полезно держать перед глазами, потому что они объясняют большинство ошибок «запись не влезает».
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Константа
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Значение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где действует
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{MAX\_STATE} & 384 & Обучение: state-токены по умолчанию \\
+\texttt{MAX\_BRANCH} & 1024 & Обучение: state + одна вопросная ветка \\
+\texttt{MAX\_PACKED} & 2048 & Обучение: packed-запись (state + все ветки) \\
+\texttt{MAX\_TRAIN\_STATE} & 7 552 & Максимальный \texttt{-\/-max\_state} при обучении \\
+\texttt{SERVE\_MAX\_STATE} & 8 192 & Serving: state-токены \\
+\texttt{SERVE\_MAX\_BRANCH} & 8 192 & Serving: одна строка (state + ветка) \\
+\texttt{SERVE\_MAX\_PACKED} & 16 384 & Serving: один packed-проход; длиннее --- row form \\
+\end{longtable}
+
+\texttt{MAX\_TRAIN\_STATE} получается арифметикой: \texttt{SERVE\_MAX\_BRANCH\ -\ (MAX\_BRANCH\ -\ MAX\_STATE)\ =\ 8192\ -\ 640\ =\ 7552}. Смысл в том, что при обучении на более длинном state каждая ветка сохраняет свой бюджет: \texttt{training\_context(max\_state)} увеличивает \texttt{max\_branch} и \texttt{max\_packed} ровно на столько же, на сколько подняли state. Это защищает от ситуации «state вырос, а вопрос перестал влезать».
+
+Serving допускает 8 192 state-токена и 8 192 токена на строку, но обучение покрывало максимум 384 и 1 024. Это записано в Limitations README: длинный контекст не проверен обучением. Если ваши документы длиннее, вы можете их подать, но качество не гарантировано; для длинных state нужен отдельный этап обучения (глава 35).
+
+\section{Переменные Modal и деплоя}
+
+\texttt{modal\_app.py} и \texttt{skills/kev-deploy/scripts/kev\_serve.py} читают своё окружение в момент запуска или деплоя. Это не \texttt{LoadOptions} и не серверные переменные: они выбирают GPU, приложение и образ.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Переменная
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Действие
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+По умолчанию
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{KEV\_GPU} & \texttt{modal\_app.py} & Тип GPU для study/smoke; \texttt{H200:8} --- восемь GPU. & \texttt{H100} \\
+\texttt{KEV\_APP\_NAME} & \texttt{modal\_app.py} & Изоляция research-деплоя (свои функции и volume-скоуп). & \texttt{kev-research} \\
+\texttt{KEV\_HF\_SECRET} & \texttt{modal\_app.py} & Имя Modal Secret с \texttt{HF\_TOKEN}. Без него --- public-модели. & не задана \\
+\texttt{KEV\_MODEL} & \texttt{kev\_serve.py} & Hub id модели, опционально \texttt{@revision}. & \texttt{jaredpalmer/kev-4b} \\
+\texttt{KEV\_MIN\_CONTAINERS} & \texttt{kev\_serve.py} & \texttt{1} держит контейнер тёплым; \texttt{0} --- scale-to-zero. & \texttt{0} \\
+\texttt{KEV\_REGION} & \texttt{kev\_serve.py} & Регион для flash-эндпоинта. & не задана \\
+\texttt{KEV\_FLASH} & \texttt{kev\_serve.py} & \texttt{1} --- экспериментальный direct HTTP server Modal. & \texttt{0} \\
+\texttt{KEV\_REF} & \texttt{kev\_serve.py} & Commit Kev, чей пакет ставится в образ. & пин в файле \\
+\texttt{KEV\_REMOTE\_API\_KEY} & клиенты & Ключ для \texttt{RemotePredictor}, если сервер закрыт. & не задана \\
+\texttt{HF\_TOKEN} & загрузчик HF & Доступ к gated/private моделям и датасетам. & не задана \\
+\texttt{AI\_GATEWAY\_API\_KEY} & \texttt{kev.jev} & Ключ Vercel AI Gateway для judge/eval путей. & не задана \\
+\end{longtable}
+
+У \texttt{kev\_serve.py} есть важное правило: \texttt{KEV\_FLASH=1} требует \texttt{KEV\_REGION} и принудительно поднимает \texttt{KEV\_MIN\_CONTAINERS} до 1. Flash-прокси не умеет быстро будить приложение из нуля и несколько минут отвечает 503. Это не прихоть, а следствие того, как устроен direct-сервер Modal.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} закрытый деплой 9B на H100 с тёплым контейнером}
+\PYG{n+nv}{KEV\PYGZus{}MODEL}\PYG{o}{=}jaredpalmer/kev\PYGZhy{}9b\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}GPU}\PYG{o}{=}H100\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}MIN\PYGZus{}CONTAINERS}\PYG{o}{=}\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{n+nv}{KEV\PYGZus{}API\PYGZus{}KEY}\PYG{o}{=}\PYG{k}{\PYGZdl{}(}openssl\PYG{+w}{ }rand\PYG{+w}{ }\PYGZhy{}hex\PYG{+w}{ }\PYG{l+m}{24}\PYG{k}{)}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }uv\PYG{+w}{ }run\PYG{+w}{ }modal\PYG{+w}{ }deploy\PYG{+w}{ }skills/kev\PYGZhy{}deploy/scripts/kev\PYGZus{}serve.py
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{kevcallout}{Практика}{practice}
+Держите конфигурацию в одном месте. Для локальной работы это \texttt{.env}-файл или \texttt{direnv}, для CI --- явные \texttt{KEV\_*} в шаге, для Modal --- \texttt{SETTINGS} в \texttt{kev\_serve.py}. Не смешивайте: если \texttt{KEV\_DTYPE=fp32} стоит в вашем shell, а сервер в контейнере считает bf16, вы будете сравнивать два разных численных пути и называть это регрессией.
+\end{kevcallout}
+
+\section{Приоритет и источники значений}
+
+Порядок простой и его стоит запомнить:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Явный аргумент CLI} (\texttt{-\/-dtype}, \texttt{-\/-device}, \texttt{-\/-port}, \texttt{-\/-run}) --- высший приоритет.
+\item
+  \textbf{\texttt{LoadOptions}, переданный в код} --- если библиотека вызывает \texttt{Checkpoint.load(device,\ opts)}.
+\item
+  \textbf{\texttt{KEV\_*} окружение} --- только там, где entrypoint вызывает \texttt{LoadOptions.from\_env()}.
+\item
+  \textbf{Умолчания \texttt{LoadOptions}} --- fp32, merged, torch, без graphs/fused.
+\item
+  \textbf{Серверные умолчания} --- bf16, auto-backend, graphs и fused на CUDA, prefix cache 4.
+\end{enumerate}
+
+Это значит, что \texttt{KEV\_TEMPERATURE} не подействует на \texttt{Checkpoint.load(device)} без \texttt{opts}: библиотека не читает окружение сама. И наоборот, \texttt{-\/-device\ cuda} в \texttt{kev.train} не включает bf16 автоматически --- для этого нужен \texttt{-\/-dtype\ bf16}. Автоматика живёт только в \texttt{kev.serve}, и только когда поле \texttt{None}.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Вопрос
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ответ
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Кто читает \texttt{KEV\_*}? & CLI-entrypoint'ы через \texttt{LoadOptions.from\_env}, \texttt{serve.py}, \texttt{modal\_app.py}, \texttt{kev\_serve.py} \\
+Читает ли \texttt{Checkpoint.load} окружение? & Нет; передайте \texttt{LoadOptions.from\_env()} или явный \texttt{LoadOptions} \\
+Меняет ли \texttt{KEV\_DTYPE} ответ? & Да, на границах bf16; argmax меняется примерно на одном вопросе из 300 (README) \\
+Что даёт \texttt{KEV\_MERGE=0}? & Несвёрнутую LoRA на torch; медленнее, ближе к обучению для fp32-базы \\
+Что делает \texttt{KEV\_BACKEND=auto}? & MLX на MPS для гибридных баз при mlx-lm, иначе torch \\
+Где температура? & \texttt{head.pt{[}"temperature"{]}}; \texttt{PointerHead} применяет её только в eval \\
+\end{longtable}
+
+\begin{kevcallout}{Ловушка}{trap}
+Не запускайте \texttt{uvicorn\ -\/-workers\ \textgreater{}\ 1} с одной GPU и одной моделью. Каждый worker загрузит свою копию весов, и вместо ускорения вы получите OOM или кратное падение throughput. \texttt{kev.serve} сам батчит запросы на одном модельном потоке; масштабирование делается контейнерами, а не процессами внутри одного контейнера.
+\end{kevcallout}
+
+\section{Размеры моделей и память}
+
+Конфигурация тесно связана с тем, влезает ли модель. Ниже --- грубая арифметика по весам, без KV-кэша и буферов. Она нужна, чтобы выбрать \texttt{KEV\_DTYPE} и GPU, а не как точное измерение.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.1765}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.1765}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2353}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2353}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.1765}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+База
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+BF16-веса
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+fp32-веса
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда serving влезает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Kev-0.8B & Qwen3.5-0.8B & \textasciitilde1.5 ГБ & \textasciitilde3 ГБ & L4, любой Apple Silicon \\
+Kev-4B & Qwen3.5-4B & \textasciitilde8.4 ГБ & \textasciitilde17 ГБ & L40S, H100, 32 ГБ Mac \\
+Kev-9B & Qwen3.5-9B & \textasciitilde18 ГБ & \textasciitilde36 ГБ & L40S/H100; fp32 merge требует \textasciitilde36 ГБ \\
+Kev-27B & Qwen3.8-27B & \textasciitilde55 ГБ (66 резидентных) & не грузится на 80 ГБ вместе с буферами & B200, H200, H100 80 ГБ \\
+\end{longtable}
+
+У 27B есть отдельная причина всегда оставаться в bf16: чекпоинт обучен с \texttt{-\/-weights\_dtype\ bf16}, поэтому грузится bf16 и несвёрнутым. \texttt{LoadOptions} это учитывает: full/bf16-чекпоинты не сворачиваются, если не попросить \texttt{fused}. А \texttt{KEV\_DTYPE=fp32} для 27B на 80 ГБ не поместится вместе с serving-буферами.
+
+\section{Конфигурация в коде, а не в голове}
+
+Три профиля для воспроизводимой точки отсчёта.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} локальная отладка: fp32}
+\PYG{n+nv}{KEV\PYGZus{}BACKEND}\PYG{o}{=}auto\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}DTYPE}\PYG{o}{=}fp32\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/smoke\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+
+\PYG{c+c1}{\PYGZsh{} GPU: bf16, graphs и fused\PYGZhy{}ядра}
+\PYG{n+nv}{KEV\PYGZus{}BACKEND}\PYG{o}{=}torch\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}DTYPE}\PYG{o}{=}bf16\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}CUDA\PYGZus{}GRAPHS}\PYG{o}{=}\PYG{l+m}{1}\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}FUSED}\PYG{o}{=}\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}9b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+
+\PYG{n+nv}{KEV\PYGZus{}API\PYGZus{}KEY}\PYG{o}{=}secret\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}PREFIX\PYGZus{}CACHE}\PYG{o}{=}\PYG{l+m}{256}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Финальный совет: не полагайтесь на память. Три команды отвечают на большинство вопросов о конфигурации.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} что сервер реально загрузил}
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:8009/v1/models\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+
+\PYG{c+c1}{\PYGZsh{} какие умолчания у CLI}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}help\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }sed\PYG{+w}{ }\PYGZhy{}n\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}1,40p\PYGZsq{}}
+
+\PYG{c+c1}{\PYGZsh{} что записано в чекпоинте}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}\PYG{+w}{ }\PYG{l+s}{\PYGZlt{}\PYGZlt{}\PYGZsq{}PY\PYGZsq{}}
+\PYG{l+s}{from kev.checkpoint import Checkpoint}
+\PYG{l+s}{ck = Checkpoint(\PYGZdq{}jaredpalmer/kev\PYGZhy{}4b\PYGZdq{})}
+\PYG{l+s}{m = ck.meta}
+\PYG{l+s}{print(m.base, m.base\PYGZus{}revision, m.weights, m.weights\PYGZus{}dtype, m.temperature)}
+\PYG{l+s}{print(m.extra.get(\PYGZdq{}temperature\PYGZus{}fit\PYGZdq{}, \PYGZob{}\PYGZcb{}).get(\PYGZdq{}cross\PYGZus{}validation\PYGZdq{}, \PYGZob{}\PYGZcb{}).get(\PYGZdq{}ece\PYGZdq{}))}
+\PYG{l+s}{PY}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{/v1/models} возвращает backend и precision, которые сервер использует на самом деле, а не те, что вы просили. \texttt{head.pt} хранит температуру и OOF-отчёт калибровки. Вместе это даёт провенанс: вы знаете, на каком численном пути стоит модель и какой температурой она служит.
+
+\section*{Что запомнить}
+
+\texttt{LoadOptions} --- единственный dataclass, описывающий загрузку; его умолчания (fp32, merged, torch, без graphs/fused) --- точный путь опубликованных чисел. Восемь \texttt{KEV\_*} переменных проецируют его поля; сервер дополнительно читает \texttt{KEV\_API\_KEY}, \texttt{KEV\_PREFIX\_CACHE}, \texttt{KEV\_PREFIX\_MIN\_TOKENS} и \texttt{KEV\_DATE\_FACTS}. \texttt{kev.serve} намеренно отступает от умолчаний: bf16 на GPU/Mac, CUDA graphs и fused на CUDA, auto-backend на MPS. Окружение процесс-глобальное, поэтому задавайте его одной командой, а не \texttt{export}. \texttt{KEV\_TEMPERATURE=1.0} --- сырые логиты, не «честные вероятности». Лимиты контекста --- константы \texttt{kev/model.py}: 384/1024/2048 при обучении и 8192/8192/16384 при serving.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Запустите один и тот же benchmark дважды: с \texttt{KEV\_DTYPE=fp32} и \texttt{KEV\_DTYPE=bf16}. Сравните accuracy и max \textbar Δp\textbar{} на development. Сколько ответов изменилось?
+\item
+  Прочитайте \texttt{LoadOptions.from\_env} в \texttt{kev/checkpoint.py}. Почему \texttt{KEV\_DTYPE=fp32} возвращает \texttt{torch.float32}, а не \texttt{None}? Что сломается, если вернуть \texttt{None}?
+\item
+  Поднимите сервер с \texttt{KEV\_PREFIX\_CACHE=0} и с \texttt{4}. Измерьте latency запроса с повторяющимся state и без. На какой модели разница больше --- attention-only или гибридной?
+\item
+  Выставьте \texttt{KEV\_TEMPERATURE=1.0} и прогоните \texttt{kev.calibrate\ -\/-rows\ runs/.../development/rows.json}. Сравните ECE с shipped температурой. Объясните, почему argmax не меняется.
+\item
+  Составьте таблицу «переменная → кто читает → на что влияет» для \texttt{KEV\_BACKEND}, \texttt{KEV\_FUSED}, \texttt{KEV\_ATTN}. Какие из них не влияют на CPU?
+\item
+  Проверьте, влезет ли \texttt{kev-9b} в fp32 на вашей GPU. Посчитайте веса, KV-кэш на 8 192 токена и буферы. Что выгоднее: \texttt{KEV\_DTYPE=bf16} или \texttt{KEV\_MERGE=0}?
+\item
+  Откройте \texttt{/v1/models} на своём сервере. Совпадают ли backend и precision с тем, что вы просили? Если нет, найдите в \texttt{serve.py} строку, которая меняет \texttt{opts}.
+\item
+  Напишите \texttt{.env}-файл для локального воспроизведения отчёта: точный dtype, backend, температура. Проверьте, что \texttt{kev.benchmark} с ним даёт числа из \texttt{docs/claims.json}.
+\end{enumerate}

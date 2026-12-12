@@ -1,0 +1,204 @@
+В этой книге встречаются четыре типа утверждений: архитектурные факты, числа качества/латентности, операционные команды и методические рекомендации. Для них нужны разные источники. Эта глава --- единая точка входа: где проверять утверждения и как оформлять ссылки так, чтобы их можно было воспроизвести.
+
+\section{Правило provenance для чисел}
+
+Любое число, которое может измениться (accuracy, ECE, latency, VRAM, цена, throughput, размер датасета), должно иметь контекст:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Что указать
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Пример
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Что измерено & accuracy / ECE / p95 latency / VRAM peak \\
+Артефакт & checkpoint/run id, commit, model revision \\
+Данные & suite/partition, число строк/вопросов \\
+Условия & GPU/CPU, dtype, batch/concurrency, context length \\
+Источник & \texttt{report.json}, \texttt{rows.json}, README table, model card, script output \\
+\end{longtable}
+
+Хорошая формулировка:
+
+\begin{quote}
+Kev-4B, checkpoint \texttt{jaredpalmer/kev-4b@\textless{}rev\textgreater{}}, \texttt{evals/v4/transfer-v4}, partition \texttt{test}, n=\ldots, metric=accuracy, source=\texttt{runs/.../report.json}.
+\end{quote}
+
+Плохая формулировка:
+
+\begin{quote}
+Kev-4B даёт около 90\% качества.
+\end{quote}
+
+Для этой книги: учебные числа в сквозных проектах помечены как иллюстративные; числа Kev/железа/бюджетов сверяются с \texttt{README.md}, \texttt{docs/model-cards/}, \texttt{docs/claims.json}, \texttt{kev/budget.py} и committed report-файлами.
+
+\section{Kev: первичные источники в репозитории}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Артефакт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Путь / ссылка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что подтверждает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Код и история & https://github.com/daggerfu/kev (и локальный checkout) & Реализация, CLI, тесты, контракты \\
+Операционный мануал & \texttt{AGENTS.md} & Команды, ограничения, workflow, инварианты \\
+Пользовательская документация & \texttt{README.md} & Быстрый старт, serving/perf claims, API примеры \\
+Исследовательский статус & \texttt{PLAN.md} & Раунды, negative/positive findings, протокол \\
+Claims registry & \texttt{docs/claims.json} & Связь публичных числовых claims с report-файлами \\
+Model cards & \texttt{docs/model-cards/} & Рецепт, данные, метрики, provenance чекпоинтов \\
+Suites/manifests & \texttt{evals/*/manifest.json}, \texttt{kev/suite.py} & Состав данных, partitions, hash/revision policy \\
+Budget/rates & \texttt{kev/budget.py} & Ставки GPU/CPU/RAM, admission bounds \\
+API contract & \texttt{kev/api.py}, \texttt{tests/test\_api.py} & Формат System One request/response \\
+Serving/perf scripts & \texttt{scripts/serving\_bench.py}, \texttt{scripts/mlx\_parity.py} & Как получались latency/parity измерения \\
+\end{longtable}
+
+При цитировании кода указывайте commit/tag:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+kev/model.py @ \PYGZlt{}commit\PYGZhy{}sha\PYGZgt{}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Внешние модели и репозитории}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Проект
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ссылка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как использовать в книге
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Qwen3.5 model cards/configs & https://huggingface.co/Qwen/Qwen3.5-4B-Base & Архитектура backbone, \texttt{config.json}, tokenizer/model artifacts \\
+Qwen3.5 blog & https://qwen.ai/blog?id=qwen3.5 & Официальное описание hybrid architecture/MoE/Gated DeltaNet \\
+Qwen3.5 GitHub & https://github.com/QwenLM/Qwen3.5 & Официальный репозиторий/README (проверять состав артефактов) \\
+Tev / Tev1 & https://github.com/togethercomputer/tev1 & Архитектура Tev, decision runtime, примеры кода \\
+Laya & https://github.com/nandhakishorm/laya & Encoder decision model, \texttt{{[}MASK{]}} markers, fast path \\
+OLMo / AllenAI & https://allenai.org/olmo & Пример open-science LLM проекта \\
+Pythia & https://github.com/EleutherAI/pythia & Открытые чекпоинты для interpretability \\
+LLM360 & https://www.llm360.ai/ & Open training lifecycle (Amber/K2) \\
+ModernBERT & https://huggingface.co/answerdotai/ModernBERT-base & Современный encoder baseline \\
+BERT & https://huggingface.co/google-bert/bert-base-uncased & Классический encoder baseline \\
+Nomic Embed & https://huggingface.co/nomic-ai/nomic-embed-text-v1.5 & Open embedding encoder \\
+BigScience BLOOM & https://huggingface.co/bigscience/bloom & Пример открытой LLM с RAIL ограничениями \\
+StarCoder2 & https://huggingface.co/bigcode/starcoder2-15b & Пример открытой code-модели/процесса \\
+\end{longtable}
+
+\section{Открытость, лицензии и определения}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Источник
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ссылка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Зачем
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Model Openness Framework & https://arxiv.org/abs/2403.13784 & Таксономия открытости моделей/артефактов \\
+OSI Open Source AI Definition & https://opensource.org/ai/open-source-ai-definition & Критерии open source AI; полезно не путать с open-weight \\
+Hugging Face model cards / licenses & https://huggingface.co/docs/hub/repositories-licenses & Практическая проверка лицензий и карточек моделей \\
+\end{longtable}
+
+\section{Архитектура и методы (выборочно)}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Тема
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Источник
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Комментарий
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Qwen3.5 architecture overview & https://qwen.ai/blog?id=qwen3.5 & Hybrid attention, Gated DeltaNet, MoE context \\
+Qwen3.5-4B config/model card & https://huggingface.co/Qwen/Qwen3.5-4B-Base/blob/main/config.json & Конкретные поля \texttt{layer\_types}, размеры, linear/full attention \\
+Gated DeltaNet (background) & https://arxiv.org/abs/2412.06464 & Линейный attention/дельта-правило (фон для главы 47) \\
+Mamba / selective state spaces (background) & https://arxiv.org/abs/2312.00752 & Исторический фон для SSM/linear-time sequence models \\
+Transformers / self-attention & https://arxiv.org/abs/1706.03762 & Базовая ссылка для attention-механизма \\
+LoRA & https://arxiv.org/abs/2106.09685 & Низкоранговая адаптация \\
+BERT & https://arxiv.org/abs/1810.04805 & Encoder-only masked LM baseline \\
+RoBERTa & https://arxiv.org/abs/1907.11692 & Практики pretraining encoder-моделей \\
+Focal loss & https://arxiv.org/abs/1708.02002 & Для обсуждения focal loss в главе 39 \\
+\end{longtable}
+
+Примечание: список не пытается быть полной библиографией по LLM. Он покрывает источники, которые нужны для проверки ключевых утверждений книги.
+
+\section{Как ссылаться в тексте}
+
+Рекомендуемый формат для инженерной книги:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Код:} \texttt{путь\ @\ commit} (и при необходимости функция/класс).
+\item
+  \textbf{Эксперимент:} run id + suite/partition + report path.
+\item
+  \textbf{Внешняя модель:} HF repo id + revision/tag + дата обращения.
+\item
+  \textbf{Внешняя статья/блог:} название + год/дата + URL.
+\end{itemize}
+
+Пример:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+См. `kev/model.py` (`branch\PYGZus{}mask\PYGZus{}batch`, commit 025d495) и model card Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base (config.json, accessed 2026\PYGZhy{}12\PYGZhy{}12).
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Чего не должно быть в источниках}
+
+\begin{itemize}
+\tightlist
+\item
+  Чисел без partition/report/условий.
+\item
+  Утверждений «полностью открытая модель» без проверки данных/кода/логов/лицензии.
+\item
+  Ссылок на закрытые приватные артефакты как на доказательство публичного claim.
+\item
+  Выводов «стало лучше», если нет парного сравнения или доверительного интервала.
+\end{itemize}
+
+Если источник недоступен (private dataset, gated artifact), это нужно писать прямо. Для публичного claim в Kev доказательство должно вести к committed/public artifact.

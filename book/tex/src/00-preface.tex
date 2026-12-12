@@ -1,0 +1,169 @@
+Эта книга --- про новый, но уже заметный класс моделей: \textbf{decision models}. Они не пишут текст и не ведут диалог. Они читают \texttt{state}, оценивают предложенные варианты ответа и возвращают вероятности. Если вам нужно разложить входящее письмо по пяти полкам, проверить комментарий на соответствие политике, выбрать ход из списка легальных ходов или отранжировать десять вакансий, обычная генеративная модель --- не самый удобный инструмент. Decision model решает именно эту задачу: один \texttt{prefill}, типизированный ответ, вероятности вместо свободного текста.
+
+Книга выросла из репозитория \href{https://github.com/jaredpalmer/kev}{Kev} --- открытой реализации такой модели на Qwen3.5 и Qwen3.8. Но она не только про Kev. В каталоге Ollama уже четырнадцать decision-моделей от разных команд, и все они говорят на одном контракте \textbf{System One}. Мы разберём этот контракт, научимся сравнивать модели на своих данных, а затем построим decision-модель сами --- с нуля, из готового decoder-а и из готового encoder-а. Kev здесь выбран потому, что у него открыты код, данные, отчёты и обучение: на нём можно проверить каждое утверждение, а не поверить на слово.
+
+\section*{Кому это нужно}
+
+Книга написана для инженера, который знает Python и HTTP и хочет применять вероятностные модели в продукте. Для ML-исследователя здесь тоже есть материал --- внутренности Kev, лоссы, калибровка, статистика, --- но доказательств и measure theory не будет. Математика даётся обзорно, с числовыми примерами и указанием, где именно она живёт в коде.
+
+Три способа читать книгу:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Ваш профиль
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что читать
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что пропустить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Продуктовый инженер & 1--3, 6--7, 16--22, 30 & 9--15, 24--29, 31--37 \\
+ML-инженер, хочет обучить свою & 1--8, 23--37 & 19--22 по желанию \\
+Исследователь, хочет понять и воспроизвести & всё, особенно 9--15, 27--37 & ничего \\
+Только запустить и попробовать & 16, 17, 19, 30 & остальное как справочник \\
+\end{longtable}
+
+Если вы впервые видите decision-модель, начните с главы 1. Если уже запускали Kev, но хотите обучить свою --- сразу глава 23. Если вам нужен справочник по флагам и переменным окружения --- часть VI и приложения.
+
+\section*{Что установлено и проверено}
+
+Числа, команды и листинги в книге проверены на машине со следующими параметрами. Это не «средний ноутбук» и не «типичный сервер», а конкретный стенд; для локальных замеров это важно.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Параметр
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Дата снимка & 10 декабря 2026 \\
+Kev & коммит \texttt{025d495}, ветка \texttt{main} \\
+Python & 3.13.18 \\
+Ollama & 0.40.21 \\
+GPU & NVIDIA Tesla T4, 15 GB \\
+RAM & 12 GB \\
+Модели в Ollama & см. \texttt{ollama\ list}; каталог и замер --- глава 2 и приложение F \\
+\end{longtable}
+
+Версии меняются. Если ваша машина новее, числа задержки и памяти будут другими; команды и контракт --- нет. В предисловии к каждому изданию фиксируется коммит Kev и ревизии чекпоинтов, потому что модель без версии --- это анекдот, а не результат.
+
+\section*{Как запускать примеры}
+
+Все примеры из книги можно запустить из корня репозитория. Для Kev нужен \texttt{uv}:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nb}{cd}\PYG{+w}{ }kev
+uv\PYG{+w}{ }sync\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Для локального каталога Ollama --- сам Ollama и любая из установленных моделей:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+ollama\PYG{+w}{ }list
+ollama\PYG{+w}{ }pull\PYG{+w}{ }kev:latest
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/v1/systemone\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}model\PYGZdq{}:\PYGZdq{}kev\PYGZdq{},\PYGZdq{}state\PYGZdq{}:\PYGZdq{}I was charged twice.\PYGZdq{},}
+\PYG{l+s+s1}{       \PYGZdq{}questions\PYGZdq{}:\PYGZob{}\PYGZdq{}billing\PYGZdq{}:\PYGZob{}\PYGZdq{}type\PYGZdq{}:\PYGZdq{}noul\PYGZdq{},\PYGZdq{}instructions\PYGZdq{}:\PYGZdq{}Is this about billing?\PYGZdq{}\PYGZcb{}\PYGZcb{}\PYGZcb{}\PYGZsq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Код из главы 24 (\texttt{book/code/python/tiny\_decision.py}) не требует ничего, кроме PyTorch, и обучается на CPU меньше чем за минуту. Код конвертации decoder/encoder-моделей (главы 31--32) требует \texttt{transformers} и, для LoRA, \texttt{peft}; он написан как учебный скелет, а не как production-библиотека.
+
+\begin{kevcallout}{Практика}{practice}
+Не устанавливайте все модели каталога сразу. Начните с одной маленькой (\texttt{laya} или \texttt{tev1:0.8b}), проверьте контракт, затем возьмите модель под ваше железо. Каталог --- это меню, а не список обязательных зависимостей.
+\end{kevcallout}
+
+\section*{Как устроена книга}
+
+Книга состоит из шести частей и приложений.
+
+\textbf{Часть I} объясняет, что такое decision model, как устроен каталог Ollama, какой контракт у System One, какая вероятностная математика нужна для калибровки, как выглядит архитектура и где у неё пределы.
+
+\textbf{Часть II} открывает Kev: поток данных, токенизация и маски, LoRA и pointer head, чекпоинты и бэкенды, serving, метрики и research harness. Это не обзор ради обзора: почти каждая глава отвечает на вопрос «почему здесь сделано именно так».
+
+\textbf{Часть III} --- практика с готовой моделью: установка, HTTP API, Python SDK, рецепты, шахматы, сложные кейсы, деплой и эксплуатация.
+
+\textbf{Часть IV} --- создание decision-модели с нуля. Сначала мы строим крошечную модель на PyTorch, где виден каждый тензор, затем обсуждаем, что меняется при переходе к предобученному backbone, как собрать данные, обучить, откалибровать, оценить и задеплоить свою модель. Завершается часть сквозным проектом support triage.
+
+\textbf{Часть V} --- переделка готовых моделей. Глава 31 берёт decoder (Qwen, Llama, GPT-2-класс) и превращает его в decision model. Глава 32 делает то же с encoder-моделью (BERT, ModernBERT, RoBERTa), где двунаправленное внимание меняет всю конструкцию. Глава 33 помогает выбрать между decoder, encoder и обучением с нуля. Главы 34--37 --- это дообучение Kev, full-weight SFT, продвинутые лоссы и release-процесс.
+
+\textbf{Часть VI} --- справочник: CLI, переменные окружения, troubleshooting, глоссарий. \textbf{Приложения} содержат JSON-схемы, таблицу suites, схему \texttt{head.pt}, шпаргалку, разбор rounds/PLAN, каталог Ollama и таблицы по железу и стоимости.
+
+\section*{Обозначения}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Термин
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{state} & текст, JSON или массив, который модель оценивает \\
+\texttt{question} & именованный вопрос с типом, инструкцией и вариантами \\
+\texttt{option} / \texttt{variant} & один допустимый ответ внутри вопроса \\
+\texttt{choice} & вопрос с неупорядоченным словарём вариантов \\
+\texttt{noul} & да/нет; вероятность \texttt{true} \\
+\texttt{score} & вопрос с упорядоченными уровнями; ответ --- ожидаемый уровень \\
+\texttt{pointer\ head} & маленькая голова, которая считает логиты вариантов по скрытым состояниям на их границах \\
+\texttt{prefill} & один проход по входу без авторегрессивной генерации \\
+\texttt{temperature} & параметр, который делит логиты перед softmax и меняет калибровку \\
+\texttt{LoRA} & низкоранговый адаптер, который дообучает небольшую часть весов \\
+\texttt{delta} & дообучение уже выпущенного чекпоинта на новом workload \\
+\texttt{full\ FT} & дообучение всех весов backbone, а не только адаптера \\
+\texttt{ECE} & expected calibration error, средняя разница между уверенностью и точностью \\
+\texttt{Brier} & proper scoring rule для вероятностей; меньше --- лучше \\
+\texttt{AURC} & area under the risk-coverage curve; качество селективного предсказания \\
+\texttt{suite} & замороженный набор данных с манифестом и разбиением \\
+\texttt{round} & зарегистрированный эксперимент с правилом выбора до чтения test \\
+\end{longtable}
+
+\section*{Что книга не покрывает}
+
+Здесь нет полного курса по трансформерам, обучения с подкреплением или распределённым системам. Мы объясняем только то, что нужно для decision-моделей: prefill, маски, pointer readout, калибровку, оценку и serving. Мы не учим писать production-инфраструктуру на Kubernetes и не обещаем, что одна модель заменит бизнес-логику. Decision model возвращает вероятность; решение о действии остаётся за вами.
+
+Книга также не утверждает, что Kev --- лучшая модель каталога. У него открыты код и отчёты, поэтому он удобен как учебный стенд. Сравнение с другими моделями --- в главе 2 и в вашем собственном эксперименте, а не в маркетинговой таблице.
+
+\begin{kevcallout}{Ловушка}{trap}
+Самая дорогая ошибка в этом классе задач --- начать с выбора модели, а не с данных и метрики. Модель, которая выигрывает чужой бенчмарк, может проиграть вашему baseline на ваших строках. Сначала определите, что такое правильный ответ и сколько стоит ошибка; потом выбирайте архитектуру. Глава 23 даёт шаблон.
+\end{kevcallout}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Выпишите три решения, которые вы принимаете регулярно и которые сводятся к выбору из списка. Для каждого укажите state, вопрос и полный список вариантов.
+\item
+  Запустите \texttt{ollama\ list} и \texttt{ollama\ show} для одной decision-модели. Запишите параметры, квантизацию, контекст и лицензию. Сравните с таблицей главы 2.
+\item
+  Откройте \texttt{book/code/python/first\_request.py} и поменяйте вопрос так, чтобы он возвращал \texttt{score} из трёх уровней. Какие поля ответа изменились?
+\item
+  Решите, какой из трёх путей вам ближе: готовая модель, дообучение Kev или своя модель. Запишите, каких данных и вычислений не хватает для выбранного пути.
+\item
+  Прочитайте \texttt{PLAN.md} и найдите один negative result. Объясните, почему он всё равно полезен.
+\end{enumerate}

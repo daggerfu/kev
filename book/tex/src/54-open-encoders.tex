@@ -1,0 +1,208 @@
+После главы про открытость LLM логично задать тот же вопрос про энкодеры. Encoder-only модели (BERT-style) часто используются для retrieval, классификации, reranking, извлечения признаков и как backbone для decision/embedding систем. И здесь действует та же развилка: open-weight и fully open --- это не одно и то же.
+
+\section{Что такое encoder-only модель}
+
+Encoder-only модель читает вход целиком и строит представления токенов/последовательности. В отличие от decoder-only LLM, она обычно не генерирует текст по одному токену, а использует bidirectional attention.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+Decoder\PYGZhy{}only (GPT/Qwen):          Encoder\PYGZhy{}only (BERT/ModernBERT):
+x1 x2 x3 \PYGZhy{}\PYGZgt{} predicts next token   x1 x2 x3 \PYGZlt{}\PYGZhy{}\PYGZgt{} x1 x2 x3
+causal mask                       bidirectional attention
+generation                        representations / classification / embeddings
+\end{Verbatim}
+\end{kevcodebox}
+
+Для decision-задач encoder удобен, когда нужно понять весь state сразу (как в Laya). Для генерации текста он обычно не подходит.
+
+\section{Уровни открытости для энкодеров}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Уровень
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что открыто
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что можно честно заявить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Open-weight encoder & Веса, config, tokenizer & Можно запускать, анализировать активации, дообучать \\
+Fully open encoder & Веса + код обучения + данные/recipe + конфиги + логи & Можно воспроизводить обучение и делать полный разбор \\
+Closed/API embedding service & Только API & Можно измерять поведение, но не устройство/обучение \\
+\end{longtable}
+
+Для статьи «как устроен и как обучался» нужен fully open encoder.
+
+\section{Практические кандидаты}
+
+Ниже ориентиры (лицензии и состав артефактов нужно проверять по конкретному релизу).
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Почему интересна
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Нюанс
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\textbf{ModernBERT} (base/large) & Encoder, modern BERT & Современный fully-open ориентир, длинный контекст, удобен для разбора & Проверить лицензию/артефакты релиза \\
+\textbf{EuroBERT} & Encoder & Заявлен как fully open multilingual encoder & Проверить data/code/license по карточке \\
+\textbf{Nomic Embed v1.5} & Embedding encoder & Хорош для contrastive/embedding pipeline & Embedding-модель, не MLM-классика \\
+\textbf{BERT base} & Encoder & Классика, огромная литература по probing/interpretability & Данные обучения не полностью воспроизводимы \\
+\textbf{RoBERTa} & Encoder & Сильный baseline & Не fully open по данным \\
+\textbf{DeBERTa / DistilBERT / E5 / BGE} & Encoder/embedding & Полезные open-weight baselines & Обычно не полный training recipe/data stack \\
+\end{longtable}
+
+Практическая рекомендация:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{основной fully open разбор} --- ModernBERT;
+\item
+  \textbf{классический interpretability baseline} --- BERT-base;
+\item
+  \textbf{embedding/contrastive кейс} --- Nomic Embed.
+\end{itemize}
+
+\section{Что смотреть в encoder-модели}
+
+Мини-чеклист:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+LICENSE
+config.json
+tokenizer.json / vocab
+model weights
+training code / recipe
+data composition / filters / dedup
+checkpoints / logs
+eval scripts
+\end{Verbatim}
+\end{kevcodebox}
+
+В \texttt{config.json} encoder обычно важны:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{hidden\_size}, \texttt{num\_hidden\_layers}, \texttt{num\_attention\_heads};
+\item
+  \texttt{intermediate\_size};
+\item
+  \texttt{max\_position\_embeddings};
+\item
+  \texttt{vocab\_size}, tokenizer special tokens;
+\item
+  тип positional embeddings / attention implementation.
+\end{itemize}
+
+\section{Мини-эксперимент: посмотреть attention/hidden states}
+
+Ниже безопасный локальный шаблон (без обучения). Он показывает, как снять hidden states/attention.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{transformers}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{AutoTokenizer}\PYG{p}{,} \PYG{n}{AutoModel}
+
+\PYG{n}{model\PYGZus{}id} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answerdotai/ModernBERT\PYGZhy{}base}\PYG{l+s+s2}{\PYGZdq{}}  \PYG{c+c1}{\PYGZsh{} замените на нужный open encoder}
+\PYG{n}{tok} \PYG{o}{=} \PYG{n}{AutoTokenizer}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{n}{model\PYGZus{}id}\PYG{p}{)}
+\PYG{n}{model} \PYG{o}{=} \PYG{n}{AutoModel}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{n}{model\PYGZus{}id}\PYG{p}{,} \PYG{n}{attn\PYGZus{}implementation}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{eager}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n}{model}\PYG{o}{.}\PYG{n}{eval}\PYG{p}{(}\PYG{p}{)}
+
+\PYG{n}{text} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{SRE alert: 5xx rate is above 5}\PYG{l+s+si}{\PYGZpc{} a}\PYG{l+s+s2}{fter deploy.}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{inputs} \PYG{o}{=} \PYG{n}{tok}\PYG{p}{(}\PYG{n}{text}\PYG{p}{,} \PYG{n}{return\PYGZus{}tensors}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pt}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+\PYG{n}{out} \PYG{o}{=} \PYG{n}{model}\PYG{p}{(}\PYG{o}{*}\PYG{o}{*}\PYG{n}{inputs}\PYG{p}{,} \PYG{n}{output\PYGZus{}hidden\PYGZus{}states}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,} \PYG{n}{output\PYGZus{}attentions}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{)}
+
+\PYG{c+c1}{\PYGZsh{} hidden\PYGZus{}states: tuple(length = layers + 1), each [batch, seq, hidden]}
+\PYG{c+c1}{\PYGZsh{} attentions: tuple(length = layers), each [batch, heads, seq, seq]}
+\PYG{n}{last} \PYG{o}{=} \PYG{n}{out}\PYG{o}{.}\PYG{n}{hidden\PYGZus{}states}\PYG{p}{[}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{]}
+\PYG{n}{attn0} \PYG{o}{=} \PYG{n}{out}\PYG{o}{.}\PYG{n}{attentions}\PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]}
+
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{last}\PYG{o}{.}\PYG{n}{shape}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{attn0}\PYG{o}{.}\PYG{n}{shape}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Что можно извлечь дальше:
+
+\begin{itemize}
+\tightlist
+\item
+  probing classifier на token/CLS представлениях;
+\item
+  attention maps по слоям/головам;
+\item
+  cosine similarity между вариантами/документами;
+\item
+  анализ сдвига представлений после fine-tune.
+\end{itemize}
+
+\section{Где open encoder полезен в Kev-книге}
+
+Энкодеры важны для понимания альтернативы decoder-архитектуре:
+
+\begin{itemize}
+\tightlist
+\item
+  Laya использует encoder-подход (ModernBERT-подобная идея: bidirectional encoding + decision head);
+\item
+  encoder проще для representation learning и некоторых decision/embedding задач;
+\item
+  decoder проще совмещать с LLM ecosystem и генеративными расширениями.
+\end{itemize}
+
+Поэтому честное сравнение архитектур должно включать и open encoders.
+
+\section*{Источники}
+
+\begin{itemize}
+\tightlist
+\item
+  ModernBERT (Answer.AI / Hugging Face): https://huggingface.co/answerdotai/ModernBERT-base
+\item
+  BERT: https://huggingface.co/google-bert/bert-base-uncased
+\item
+  Nomic Embed: https://huggingface.co/nomic-ai/nomic-embed-text-v1.5
+\item
+  EuroBERT project: https://huggingface.co/EuroBERT
+\item
+  Model Openness Framework: https://arxiv.org/abs/2403.13784
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Классифицируйте BERT, ModernBERT и Nomic Embed по уровню открытости.
+\item
+  Какие артефакты нужны, чтобы назвать encoder fully open?
+\item
+  Почему attention map из encoder нельзя интерпретировать так же, как causal mask в decoder?
+\item
+  Для каких задач encoder удобнее decoder?
+\item
+  Какой encoder вы бы выбрали для статьи про interpretability и почему?
+\end{enumerate}

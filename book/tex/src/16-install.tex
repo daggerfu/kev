@@ -1,0 +1,388 @@
+Чистая машина, клон репозитория и три команды --- всё, что отделяет вас от первого ответа Kev. Но именно на этом отрезке чаще всего ломается воспроизводимость: не та версия Python, пропущенный extra, скачанный не тот чекпоинт, сервер поднялся на другом порту. Эта глава проводит путь до первого \texttt{choice}, \texttt{noul} и \texttt{score} и показывает, где именно нужно смотреть, когда что-то пошло не так.
+
+Начните с самого короткого варианта. Он же --- самый полезный: если эти команды работают, дальше можно ставить что угодно.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+git\PYG{+w}{ }clone\PYG{+w}{ }https://github.com/jaredpalmer/kev.git\PYG{+w}{ }\PYG{o}{\PYGZam{}\PYGZam{}}\PYG{+w}{ }\PYG{n+nb}{cd}\PYG{+w}{ }kev
+uv\PYG{+w}{ }sync\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Первая команда клонирует репозиторий, вторая ставит зависимости, третья поднимает HTTP-сервер с Kev-4B на порту 8009. Первый запуск скачивает адаптер, базовую модель и токенизатор; последующие запуски берут их из кэша Hugging Face. Пока идёт скачивание, сервер ещё не принимает запросы, поэтому не путайте долгий старт с зависанием.
+
+\section{Что должно быть на машине}
+
+Kev требует Python 3.12 или 3.13. В \texttt{pyproject.toml} стоит \texttt{requires-python\ =\ "\textgreater{}=3.12,\textless{}3.14"}, а файл \texttt{.python-version} фиксирует 3.13. Причина верхней границы практическая: у torch нет колёс для 3.14, и \texttt{uv\ sync} не сможет собрать окружение. Если у вас несколько интерпретаторов, \texttt{uv} возьмёт версию из \texttt{.python-version}; принудительно задать другую можно стандартными средствами \texttt{uv}, но проще не спорить с репозиторием.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Компонент
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Зачем
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что проверить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Python 3.12 или 3.13 & всё окружение & \texttt{python\ -\/-version} в окружении \texttt{uv} \\
+\texttt{uv} & ставит зависимости и запускает модули & \texttt{uv\ -\/-version} \\
+\texttt{git} & клон репозитория и обновления & \texttt{git\ -\/-version} \\
+Диск & кэш моделей и прогоны & 10--60 ГБ в зависимости от размера \\
+RAM / VRAM & веса, KV-кэш, буферы сервера & 8 ГБ для 0.8B, 16--24 ГБ для 4B, 80 ГБ для 27B \\
+\end{longtable}
+
+Размер на диске определяется не только числом параметров. Базовая модель Kev-4B в bf16 --- это около 8.4 ГБ по арифметике из главы 2, плюс адаптер, токенизатор и временные файлы загрузки. Kev-27B в bf16 --- 51 ГБ весов, а при сервинге с буферами README называет около 66 ГБ резидентной памяти. Поэтому «поставил на ноутбук» и «поставил на сервер» --- разные задачи, и начинать почти всегда стоит с 4B или 0.8B.
+
+\section{Три режима установки}
+
+Слово \texttt{sync} в инструкции значит больше, чем кажется. Базовый \texttt{uv\ sync} не ставит FastAPI: это библиотека для обучения и оценки, а не сервер. Сервер и Python SDK живут в extra \texttt{serve}. MLX на Apple Silicon приезжает вместе с \texttt{serve}, но его можно поставить и отдельно, если вы работаете только с библиотекой.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Команда
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что добавляет
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда нужна
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{uv\ sync} & torch, transformers, peft, datasets, numpy, scikit-learn, pydantic, accelerate; dev-группа с pytest, httpx и modal & обучение, benchmark, прямой вызов чекпоинта из Python \\
+\texttt{uv\ sync\ -\/-extra\ serve} & fastapi, uvicorn, typesafe-sdk; на Apple Silicon ещё mlx-lm & HTTP-сервер и TypeSafe SDK \\
+\texttt{uv\ sync\ -\/-extra\ mlx} & только mlx-lm (на Apple Silicon) & MLX-бэкенд без FastAPI \\
+\end{longtable}
+
+На Linux и Windows extra \texttt{mlx} фактически ничего не делает: зависимость помечена маркером \texttt{sys\_platform\ ==\ \textquotesingle{}darwin\textquotesingle{}} и \texttt{platform\_machine\ ==\ \textquotesingle{}arm64\textquotesingle{}}. Это не ошибка, а способ не ломать установку на машинах без Metal. Если вы запускаете сервер на Linux, вам всё равно нужен \texttt{-\/-extra\ serve}, даже если MLX вам не нужен.
+
+Проверить, что установилось именно то, что нужно, можно коротким импортом:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}c\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}import kev, torch; print(kev.\PYGZus{}\PYGZus{}file\PYGZus{}\PYGZus{}); print(torch.\PYGZus{}\PYGZus{}version\PYGZus{}\PYGZus{})\PYGZdq{}}
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}c\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}import fastapi, uvicorn, typesafe\PYGZus{}sdk; print(\PYGZsq{}serve ok\PYGZsq{})\PYGZdq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Второй импорт --- самый быстрый способ понять, почему \texttt{python\ -m\ kev.serve} падает с \texttt{ModuleNotFoundError}. Если он срабатывает, а сервер всё равно не стартует, проблема уже не в зависимостях, а в чекпоинте, устройстве или порту.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{uv\ sync} и \texttt{uv\ run} --- разные вещи. \texttt{uv\ sync} создаёт окружение, а \texttt{uv\ run} запускает команду в этом окружении. Если вы сделали \texttt{uv\ sync} без \texttt{-\/-extra\ serve}, а потом запустили \texttt{uv\ run\ -\/-extra\ serve\ python\ -m\ kev.serve}, \texttt{uv\ run} при необходимости доустановит extra. Если же запустить \texttt{uv\ run\ python\ -m\ kev.serve} без extra, сервер упадёт на импорте FastAPI. Держите \texttt{-\/-extra\ serve} в обеих командах или не указывайте его нигде.
+\end{kevcallout}
+
+\section{Какой у вас ускоритель}
+
+Kev выбирает устройство в порядке \texttt{cuda}, затем \texttt{mps}, затем \texttt{cpu} (\texttt{kev/device.py}). Это разумный порядок: если есть дискретная NVIDIA или ROCm-карта, она почти всегда быстрее встроенного GPU Apple. Но выбор устройства --- не то же самое, что выбор бэкенда и точности. Их задаёт \texttt{kev.serve} и \texttt{LoadOptions}.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Железо
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Устройство
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делает \texttt{kev.serve} по умолчанию
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что работает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+NVIDIA CUDA & \texttt{cuda} & bf16, CUDA graphs, fused-ядра Qwen3.5 & 0.8B, 4B, 9B, 27B \\
+Apple Silicon & \texttt{mps} & bf16; MLX для гибридных Qwen3.5-чекпоинтов & 0.8B, 4B, 9B; 27B не поддерживается \\
+Только CPU & \texttt{cpu} & fp32, без графов и fused-ядер & 0.8B и меньше; 4B медленно \\
+\end{longtable}
+
+На CUDA сервер включает bf16, если точность не задана явно, и добавляет CUDA graphs и fused-ядра. Оба ускорения можно отключить: \texttt{KEV\_CUDA\_GRAPHS=0} и \texttt{KEV\_FUSED=0}. Fused-ядра требуют \texttt{flash-linear-attention} ровно версии 0.5.2; это отдельная зависимость, которой нет в базовом \texttt{uv\ sync}. Если её нет, сервер на CUDA остановится при импорте \texttt{kev.fused\_qwen35}. Поставьте \texttt{flash-linear-attention==0.5.2} или запустите с \texttt{KEV\_FUSED=0}; второй путь медленнее, но не требует Triton-ядер.
+
+На Apple Silicon гибридные чекпоинты Qwen3.5 по умолчанию идут через MLX (\texttt{backend=auto}), потому что DeltaNet-слои не имеют хорошей реализации на MPS. \texttt{KEV\_BACKEND=torch} заставляет старый путь; он полезен для отладки, но обычно медленнее. Для attention-only баз MLX не используется: они нормально работают на MPS через torch. Kev-27B --- отдельный случай: это full-weight чекпоинт на Qwen3.8, для него нужен 80-гигабайтный GPU, и Mac-пути у него нет.
+
+Точность тоже настраивается. \texttt{KEV\_DTYPE=fp32} возвращает «эталонный» путь, на котором считались опубликованные числа. bf16 на GPU даёт вероятности, отличающиеся примерно на 0.01--0.03, и тот же argmax почти всегда; на Mac расхождение может доходить до 0.05, а ответ меняется примерно в одном вопросе из трёхсот (README). Для отладки и сравнения с отчётами берите fp32, для продакшена --- bf16.
+
+\section{Первый сервер}
+
+Сервер запускается модулем, а не отдельным бинарником. \texttt{-\/-run} принимает локальный каталог с \texttt{head.pt}, идентификатор Hub или идентификатор с тегом ревизии. Без \texttt{-\/-run} он сначала смотрит \texttt{runs/kev}, затем \texttt{runs/smoke}; если ни того, ни другого нет, \texttt{Checkpoint} не сможет загрузиться. Поэтому в первой команде лучше указать чекпоинт явно.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+При старте сервер печатает строку вида \texttt{serving\ jaredpalmer/kev-4b\ (...)\ on\ cuda\ via\ torch\ (bfloat16)\ :8009}. В ней видно, какой чекпоинт, какое устройство, какой бэкенд и какая точность реально используются. Позже то же самое можно получить через \texttt{GET\ /v1/models}, не заглядывая в консоль.
+
+Сервер слушает \texttt{127.0.0.1}. Флага \texttt{-\/-host} у него нет: это локальный sidecar, а не публичный сервис. Если нужен доступ с другой машины, ставьте прокси или反向-прокси, terminating TLS, и не открывайте порт в интернет напрямую. Глава 22 разбирает деплой; здесь важно запомнить, что \texttt{-\/-port} меняет только порт, но не адрес привязки.
+
+По умолчанию сервер открыт. Чтобы включить bearer-аутентификацию, задайте \texttt{KEV\_API\_KEY}:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nv}{KEV\PYGZus{}API\PYGZus{}KEY}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{k}{\PYGZdl{}(}openssl\PYG{+w}{ }rand\PYG{+w}{ }\PYGZhy{}hex\PYG{+w}{ }\PYG{l+m}{24}\PYG{k}{)}\PYG{l+s+s2}{\PYGZdq{}}\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Тогда все пути, начинающиеся с \texttt{/v1}, потребуют заголовок \texttt{Authorization:\ Bearer\ \textless{}ключ\textgreater{}}. Служебные пути вроде \texttt{/openapi.json} останутся открытыми --- это сделано намеренно, чтобы health-check и документация не зависели от ключа.
+
+\section{Первый запрос через curl}
+
+Самый честный тест --- отправить ровно тот JSON, который пойдёт в продакшене. В README есть готовый пример; он удобен тем, что содержит все три типа вопросов сразу.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }localhost:8009/v1/systemone\PYG{+w}{ }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}}
+\PYG{l+s+s1}{  \PYGZdq{}state\PYGZdq{}: \PYGZdq{}Shoes arrived two weeks late and in the wrong size. Also I see two charges on my card.\PYGZdq{},}
+\PYG{l+s+s1}{  \PYGZdq{}model\PYGZdq{}: \PYGZdq{}kev\PYGZhy{}latest\PYGZdq{},}
+\PYG{l+s+s1}{  \PYGZdq{}questions\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{    \PYGZdq{}department\PYGZdq{}:  \PYGZob{}\PYGZdq{}type\PYGZdq{}: \PYGZdq{}choice\PYGZdq{}, \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}Which team should handle this?\PYGZdq{},}
+\PYG{l+s+s1}{                    \PYGZdq{}criteria\PYGZdq{}: \PYGZob{}\PYGZdq{}returns\PYGZdq{}: \PYGZdq{}Exchanges, refunds, wrong or damaged items\PYGZdq{},}
+\PYG{l+s+s1}{                                 \PYGZdq{}shipping\PYGZdq{}: \PYGZdq{}Delivery status, delays, lost packages\PYGZdq{},}
+\PYG{l+s+s1}{                                 \PYGZdq{}billing\PYGZdq{}: \PYGZdq{}Charges, invoices, payment problems\PYGZdq{}\PYGZcb{}\PYGZcb{},}
+\PYG{l+s+s1}{    \PYGZdq{}escalate\PYGZdq{}:    \PYGZob{}\PYGZdq{}type\PYGZdq{}: \PYGZdq{}noul\PYGZdq{},  \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}Does this need urgent human attention?\PYGZdq{}\PYGZcb{},}
+\PYG{l+s+s1}{    \PYGZdq{}frustration\PYGZdq{}: \PYGZob{}\PYGZdq{}type\PYGZdq{}: \PYGZdq{}score\PYGZdq{}, \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}How frustrated is the customer?\PYGZdq{},}
+\PYG{l+s+s1}{                    \PYGZdq{}criteria\PYGZdq{}: [\PYGZdq{}Calm\PYGZdq{}, \PYGZdq{}Frustrated\PYGZdq{}, \PYGZdq{}Very angry\PYGZdq{}]\PYGZcb{}}
+\PYG{l+s+s1}{  \PYGZcb{}\PYGZcb{}\PYGZsq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ Kev-4B в bf16 на Apple M5 из README выглядит так:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}answers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}department\PYGZdq{}}\PYG{p}{:}\PYG{+w}{  }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.21}\PYG{p}{,}
+\PYG{+w}{                     }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.47}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.28}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.25}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}\PYG{+w}{ }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}escalate\PYGZdq{}}\PYG{p}{:}\PYG{+w}{    }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.93}\PYG{+w}{ }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}frustration\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{1.44}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.78}\PYG{p}{,}
+\PYG{+w}{                     }\PYG{n+nt}{\PYGZdq{}legend\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Calm\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Frustrated\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Very angry\PYGZdq{}}\PYG{+w}{ }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{                     }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.00}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.56}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.44}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}usage\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}input\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{101}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}output\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{161}\PYG{+w}{ }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}latency\PYGZus{}ms\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{495}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь важно не число, а форма. \texttt{department} вернул ключ из вашего \texttt{criteria}, а не текст; \texttt{escalate} вернул одну вероятность \texttt{true}; \texttt{frustration} вернул ожидаемый уровень и \texttt{legend}, по которому индекс снова превращается в текст. \texttt{usage.output\_tokens} --- это токены сериализованного ответа, а не сгенерированные токены: генерации здесь нет. \texttt{latency\_ms} --- время модели в том батче, где выполнился запрос, без ожидания в очереди и без сети.
+
+Заголовки ответа тоже стоит посмотреть. \texttt{x-typesafe-request-id} пригодится в логах, \texttt{server-timing} отделяет время внутри процесса от сетевого. Если вы передали свой \texttt{x-typesafe-request-id}, сервер вернёт именно его; иначе сгенерирует hex-идентификатор. Это удобно для сквозной трассировки, но не является ключом идемпотентности.
+
+\section{Первый запрос из Python}
+
+Если вы уже пишете на Python, SDK короче и типобезопаснее, чем \texttt{curl}. Он входит в \texttt{-\/-extra\ serve} и говорит на том же контракте, что Jev. Файл \texttt{book/code/python/first\_request.py} ---完整ный пример: клиент, три вопроса и печать ответов.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typesafe\PYGZus{}sdk}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Choice}\PYG{p}{,} \PYG{n}{Noul}\PYG{p}{,} \PYG{n}{Score}\PYG{p}{,} \PYG{n}{TypeSafeClient}
+
+\PYG{n}{client} \PYG{o}{=} \PYG{n}{TypeSafeClient}\PYG{p}{(}
+    \PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+\PYG{p}{)}
+
+\PYG{n}{response} \PYG{o}{=} \PYG{n}{client}\PYG{o}{.}\PYG{n}{system\PYGZus{}one}\PYG{p}{(}
+    \PYG{n}{state}\PYG{o}{=}\PYG{p}{(}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Shoes arrived two weeks late and in the wrong size. }\PYG{l+s+s2}{\PYGZdq{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I also see two charges on my card.}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{p}{)}\PYG{p}{,}
+    \PYG{n}{questions}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Choice}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Which team should handle this message?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Charges, invoices, refunds and payment problems}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{returns}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Exchanges, wrong items and damaged goods}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{technical}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{App errors, integrations and account access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Noul}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is the customer explicitly asking for a refund?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Score}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{How urgently should a human respond?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Routine}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Soon}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Immediate}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{p}{)}
+
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{probabilities}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{nouls}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{noul}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{scores}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{score}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Обратите внимание на три вещи. \texttt{base\_url} --- корень сервера, без \texttt{/v1}: SDK сам добавляет \texttt{/v1/systemone}. \texttt{api\_key} обязан быть строкой даже на открытом локальном сервере; \texttt{"local"} --- обычная заглушка, которую сервер при выключенном \texttt{KEV\_API\_KEY} просто игнорирует. \texttt{model="kev-latest"} --- имя, которое сервер принимает наравне с \texttt{jev-latest}; оба имени обслуживают один и тот же загруженный чекпоинт.
+
+Ответ SDK раскладывает по пространствам имён: \texttt{response.choices{[}"route"{]}}, \texttt{response.nouls{[}"refund"{]}}, \texttt{response.scores{[}"urgency"{]}}. Это не словарь JSON, а типизированные объекты; подробности --- в главе 18. Если вы ждёте \texttt{response{[}"answers"{]}}, вы получите ошибку типа, а не ответ.
+
+\section{Дымовое обучение}
+
+Сервер доказывает, что инференс работает. Обучение проверяется отдельно, и для этого есть короткий прогон, который не требует скачивать 4B и не занимает час.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}n\PYGZus{}per\PYGZus{}source\PYG{+w}{ }\PYG{l+m}{40}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{4}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/smoke
+\end{Verbatim}
+\end{kevcodebox}
+
+Эта команда собирает по 40 обучающих записей из публичных источников, берёт базу по умолчанию \texttt{Qwen/Qwen3-0.6B-Base}, обучает LoRA и pointer head один эпоха и складывает результат в \texttt{runs/smoke}. По README такой прогон занимает около минуты; на CPU он тоже проходит, просто дольше. В каталоге появятся \texttt{head.pt}, \texttt{training\_config.json}, токенизатор и файлы адаптера. Модель после такого обучения почти наверняка бесполезна для реальных решений --- это проверка инфраструктуры, а не качества.
+
+Затем smoke-чекпоинт можно поднять тем же сервером:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/smoke\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Именно на этом пути ловятся самые неприятные ошибки: несовпадение версии transformers, отсутствующий \texttt{head.pt}, битый адаптер, нехватка памяти. Если smoke-прогон и его сервер работают, можно переходить к настоящему обучению. Первый этап Kev-0.8B по README занимает около 20 минут на одной H100, Kev-4B --- около часа; на Mac тот же прогон идёт, но медленно. Точные команды и флаги --- в README, AGENTS.md и главе 34.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Прогон
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что тренирует
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ориентир по времени
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+smoke & 40 записей на источник, Qwen3-0.6B & около минуты & CPU, MPS, CUDA \\
+Kev-0.8B, первый этап & \texttt{decision-v7} & около 20 минут & одна H100 \\
+Kev-4B, первый этап & \texttt{decision-v7} & около часа & одна H100 \\
+\end{longtable}
+
+\section{Сколько ждать и сколько памяти}
+
+Первая загрузка --- самый непредсказуемый этап. Время зависит от сети и от того, что уже лежит в кэше Hugging Face. Сама модель при старте тоже загружается в память: 4B в bf16 --- это около 9 ГБ весов и примерно 14 ГБ с буферами сервера (карточка Kev-4B). 27B --- 55 ГБ весов и около 66 ГБ резидентно; поэтому ему нужен B200, H200 или H100 80 ГБ.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2143}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2857}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2857}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2143}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Веса
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Память при сервинге
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Подходящее железо
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Kev-0.8B & около 1.5 ГБ в bf16 & меньше 4 ГБ с буферами & любая Apple Silicon, L4 \\
+Kev-4B & около 8.4 ГБ в bf16 & около 14 ГБ с буферами & 32 ГБ Mac, L40S, H100 \\
+Kev-9B & около 18 ГБ в bf16 & README называет около 17 ГБ GPU & L40S, H100 \\
+Kev-27B & 51 ГБ в bf16 & около 66 ГБ резидентно & B200, H200, H100 80 ГБ \\
+\end{longtable}
+
+Числа для 9B стоит читать как ориентир README, а не как гарантию: драйвер, версия CUDA и размер батча меняют запас. Если карта на 24 ГБ, 9B может влезть, но без большого запаса под конкурентные запросы; 4B туда помещается спокойно.
+
+Задержка после прогрева --- десятки миллисекунд на GPU. В README для Kev-4B указаны 18.1 мс на H100 и 41.5 мс на L40S для шести вопросов о коротком тексте; на Apple M5 --- 721 мс для нового текста и 136 мс для повторного. У Kev-0.8B на M5 --- 149 и 28 мс. Это время модели, без сети. Первый запрос после старта всегда дороже: идёт загрузка весов, прогрев ядер и, на CUDA, захват CUDA graphs.
+
+На CPU всё иначе. Глава 2 показывает замер на машине без GPU: 6.7--19.9 секунды на запрос у моделей от 0.4B до 2.7B. Kev на CPU запустится, но для интерактивного сценария это скорее отладка, чем сервис. Если GPU нет, разумнее взять 0.8B, уменьшить число вопросов и не рассчитывать на десятки миллисекунд.
+
+\section{Docker, Colab и чужая машина}
+
+В репозитории нет готового Dockerfile. Это не мешает контейнеризации, но означает, что команды \texttt{docker\ build} из этой главы были бы выдуманными. Глава 22 собирает минимальный образ; здесь достаточно перечислить, что в него должно попасть.
+
+Первое --- Python 3.12 или 3.13 и \texttt{uv}. Второе --- \texttt{uv\ sync\ -\/-extra\ serve} на этапе сборки, а не при старте контейнера. Третье --- веса: их лучше скачать в образ или смонтировать кэш \texttt{HF\_HOME}, иначе каждый холодный старт будет тянуть гигабайты. Четвёртое --- GPU-база и драйверы, если нужен CUDA. Пятое --- \texttt{KEV\_API\_KEY}, если контейнер доступен не только с localhost. И последнее: сервер внутри контейнера всё равно слушает \texttt{127.0.0.1}, поэтому снаружи его публикует прокси, а не сам \texttt{kev.serve}.
+
+В Colab логика похожа, но есть две ловушки. Диск виртуальной машины одноразовый: после перезапуска кэш моделей пропадает, если не смонтировать внешний диск. И \texttt{localhost} в Colab --- это localhost самой виртуальной машины, а не вашего браузера; нужен туннель или прокси, которого в репозитории нет. Для бесплатного T4 берите 0.8B или 4B; 27B не влезет. Команды установки те же: клон, \texttt{uv\ sync\ -\/-extra\ serve}, запуск \texttt{kev.serve} с \texttt{-\/-port}.
+
+Для одноразового HTTPS-эндпоинта проще не Docker, а \texttt{kev-deploy} на Modal: один файл, \texttt{KEV\_API\_KEY}, \texttt{modal\ deploy}. Эндпоинт масштабируется до нуля, а первый запрос после простоя ждёт около 35 секунд, пока поднимется контейнер (README). Это часто дешевле, чем держать GPU включённым, и не требует собирать образ самому.
+
+\section{Когда установка ломается}
+
+Почти все отказы на этом этапе делятся на пять групп: не то окружение, не тот Python, не та зависимость, не тот чекпоинт, не та память. Таблица ниже покрывает случаи, которые встречаются чаще всего.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Симптом
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вероятная причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{ModuleNotFoundError:\ fastapi} & \texttt{uv\ sync} без extra & \texttt{uv\ sync\ -\/-extra\ serve} \\
+\texttt{No\ solution\ found} для torch & Python 3.14 или новее & перейти на 3.12/3.13, проверить \texttt{.python-version} \\
+\texttt{ModuleNotFoundError:\ fla} & нет \texttt{flash-linear-attention} & поставить 0.5.2 или запустить с \texttt{KEV\_FUSED=0} \\
+\texttt{RuntimeError:\ ...\ need\ flash-linear-attention==0.5.2} & другая версия fla & поставить ровно 0.5.2 или \texttt{KEV\_FUSED=0} \\
+\texttt{CUDA\ out\ of\ memory} & модель или батч не влезает & меньшая модель, меньше конкурентных запросов \\
+MPS out of memory & два тренировочных процесса или лишние буферы & один процесс, не включать \texttt{output\_hidden\_states} \\
+401/403 при скачивании & закрытый или gated репозиторий & \texttt{hf\ auth\ login} или \texttt{HF\_TOKEN} \\
+\texttt{Dataset\ scripts\ are\ no\ longer\ supported} & старая загрузка Banking77 & \texttt{legacy-datasets/banking77}, репозиторий уже так делает \\
+\texttt{address\ already\ in\ use} & порт занят & другой \texttt{-\/-port} \\
+\texttt{runs/kev\ not\ found,\ falling\ back\ to\ runs/smoke} & не указан \texttt{-\/-run}, а чекпоинтов нет & указать \texttt{-\/-run} или сначала прогнать smoke \\
+сервер стартует, но запрос висит & идёт скачивание или прогрев & дождаться строки \texttt{serving\ ...}, смотреть \texttt{latency\_ms} \\
+\texttt{ollama\ pull} не скачал вес & нет сети или пропущен \texttt{-\/-extra\ serve} & повторить \texttt{ollama\ pull} и посмотреть \texttt{api/tags} \\
+\end{longtable}
+
+\begin{kevcallout}{Под капотом}{accent}
+На CUDA \texttt{kev.serve} по умолчанию включает fused-ядра и CUDA graphs. Это не «магия установки»: fused требует ровно \texttt{flash-linear-attention==0.5.2}, а graphs требуют, чтобы форма входа попала в допустимый bucket. Если захват графа не удался, сервер не падает, а оставляет этот bucket на eager-пути. Поэтому «медленно, но работает» --- нормальный признак неудачного захвата, а не повод переустанавливать всё.
+\end{kevcallout}
+
+\begin{kevcallout}{Практика}{practice}
+Прежде чем идти дальше, поднимите сервер, отправьте \texttt{curl} из раздела 16.5 и получите \texttt{GET\ /v1/models}. Если в карточке \texttt{backend} и \texttt{dtype} те, которые вы ожидали, окружение собрано правильно. Если нет --- не начинайте отладку клиента: сначала добейтесь, чтобы сервер сам о себе говорил правду.
+\end{kevcallout}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Поставьте окружение тремя способами в трёх чистых каталогах: \texttt{uv\ sync}, \texttt{uv\ sync\ -\/-extra\ serve}, \texttt{uv\ sync\ -\/-extra\ mlx}. Сравните \texttt{uv\ pip\ list} и объясните, почему \texttt{python\ -m\ kev.serve} работает только в одном из них.
+\item
+  Запустите \texttt{kev.serve} с \texttt{KEV\_DTYPE=fp32} и без него. Отправьте один и тот же запрос и сравните вероятности и \texttt{latency\_ms}. На каком железе расхождение больше и совпадает ли оно с README?
+\item
+  Скачайте Kev-0.8B и Kev-4B, замерьте холодный и прогретый запрос. Сколько времени заняла первая загрузка и сколько --- повторный старт из кэша?
+\item
+  Прогоните smoke-обучение на CPU и на GPU, если он есть. Сравните время, память и содержимое \texttt{runs/smoke}.
+\item
+  Специально сломайте установку: уберите \texttt{-\/-extra\ serve}, запустите сервер и прочитайте ошибку. Затем поставьте \texttt{flash-linear-attention} другой версии и проверьте, что происходит с \texttt{KEV\_FUSED=1} и \texttt{KEV\_FUSED=0}.
+\item
+  Поднимите сервер с \texttt{KEV\_API\_KEY} и без него. Убедитесь, что \texttt{curl} без заголовка получает 401, а \texttt{/openapi.json} остаётся доступным. Объясните, почему это сделано именно так.
+\end{enumerate}

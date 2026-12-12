@@ -1,0 +1,370 @@
+У decision-модели три части, и путать их дорого. Базовая модель читает текст и выдаёт скрытые состояния. LoRA --- небольшой адаптер, который сдвигает поведение базы под формат решений. Pointer head превращает скрытые состояния в распределение по вариантам. Обучение меняет только две последние части; база остаётся замороженной, если вы явно не выбрали full-weight.
+
+В этой главе --- что именно заморожено, что обучается, какие тензоры проходят через сеть и почему голова обучается с нуля. Числа взяты из конфигурации Qwen3.5-4B-Base и из кода \texttt{kev/model.py}.
+
+\section{База: Qwen3.5 и гибридные слои}
+
+Kev использует \texttt{AutoModelForCausalLM.from\_pretrained(...).model} --- только текстовый backbone, без LM head. Генерировать токены никто не собирается, поэтому выходная проекция на словарь не нужна: она бы занимала память и не участвовала в loss.
+
+У Qwen3.5-4B-Base 32 слоя, hidden size 2560. Конфигурация \texttt{layer\_types} чередует два типа:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+linear, linear, linear, full, linear, linear, linear, full, ...
+\end{Verbatim}
+\end{kevcodebox}
+
+Всего 24 слоя Gated DeltaNet (\texttt{linear\_attention}) и 8 слоёв полного внимания (\texttt{full\_attention}). DeltaNet --- рекуррентный слой: он поддерживает состояние, которое обновляется по мере чтения токенов, и не строит матрицу внимание «каждый с каждым». Это даёт линейную стоимость по длине, но ломает главное удобство packed-формы: рекуррентный слой не умеет игнорировать чужие сегменты через \texttt{attention\_mask}.
+
+\texttt{is\_hybrid(config)} проверяет наличие \texttt{linear\_attention} в \texttt{layer\_types}. Если флаг истинен, \texttt{DecisionModel} идёт row-формой: state считается один раз, каждый вопрос --- отдельной причинной строкой, которая продолжает state. На attention-only базе остаётся packed-форма с блочной маской. Обе формы дают одинаковый результат на attention-only модели (\texttt{tests/test\_model.py::test\_rows\_match\_packed}).
+
+\section{LoRA: что именно обучается}
+
+LoRA добавляет к выбранным линейным проекциям низкоранговую поправку \texttt{delta\ =\ B\ @\ A}, где ранг \texttt{r} много меньше размерности. База заморожена, учатся только \texttt{A}, \texttt{B} и pointer head.
+
+В \texttt{DecisionModel.\_\_init\_\_} конфигурация такая:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{r\ =\ lora} (в рецептах Kev --- 16);
+\item
+  \texttt{lora\_alpha\ =\ 2\ *\ r} (32);
+\item
+  \texttt{lora\_dropout\ =\ 0.05};
+\item
+  \texttt{task\_type\ =\ "FEATURE\_EXTRACTION"};
+\item
+  \texttt{target\_modules} зависят от \texttt{-\/-lora\_targets}.
+\end{itemize}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+\texttt{-\/-lora\_targets}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Какие проекции
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда использовать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{all} & \texttt{q/k/v/o}, \texttt{gate/up/down}, плюс на гибриде \texttt{in\_proj\_qkv/z/a/b}, \texttt{out\_proj} & Рецепт Kev по умолчанию: максимум ёмкости \\
+\texttt{dense} & \texttt{q/k/v/o}, \texttt{gate/up/down} --- без проекций DeltaNet & Дешевле; проверка, нужна ли адаптация рекуррентных слоёв \\
+\texttt{attn} & \texttt{q/k/v/o}, плюс на гибриде проекции DeltaNet & Адаптировать внимание и микшер, не трогая MLP \\
+\texttt{qv} & только \texttt{q} и \texttt{v} & Самый маленький адаптер; для быстрых экспериментов \\
+\end{longtable}
+
+Обратите внимание на неочевидность: \texttt{dense} на гибридной базе \textbf{не} включает DeltaNet-проекции, хотя название намекает на «плотные слои». \texttt{all} и \texttt{attn} включают. Это стоит проверять по \texttt{adapter\_config.json}, а не по названию флага.
+
+Размер адаптера зависит от базы и целей. У Kev-9B опубликовано 45.4M обучаемых параметров при \texttt{r=16} и целях \texttt{all} (карточка модели). Для 4B число меньше, но порядок тот же --- десятки миллионов. Это на порядки меньше полной модели, поэтому delta-обучение укладывается в один GPU.
+
+\texttt{-\/-special\_embeddings\ 1} добавляет ещё один обучаемый параметр: строки embedding для пяти служебных токенов. Обычно они не нужны --- LoRA и так адаптирует представления, --- но на маленьких базах или при сильном сдвиге домена могут помочь. Это отдельный флаг, а не часть \texttt{lora\_targets}.
+
+\begin{kevcallout}{Под капотом}{accent}
+LoRA применяется в fp32 и сливается с базой в fp32 с одним округлением до целевого dtype (\texttt{LoadOptions.merge}). В bf16 это быстрее примерно на 15\% и ближе к fp32-числам, чем несmerged-адаптер: для Kev-4B на 24 development-записях \texttt{max\ \textbar{}dp\textbar{}} 0.017 против 0.029 и 0 против 1 смены argmax. Адаптеры с обучаемыми token embeddings не сливаются: их нельзя корректно свернуть в матрицу.
+\end{kevcallout}
+
+\section{Pointer head: как текст превращается в вероятность}
+
+Голова --- это единственное место, где модель принимает решение. Она не смотрит на весь текст, а сравнивает две вещи:
+
+\begin{itemize}
+\tightlist
+\item
+  скрытое состояние токена \texttt{\textless{}decide\textgreater{}} --- «что я понял из state и инструкции»;
+\item
+  скрытые состояния закрывающих \texttt{\textless{}/opt\textgreater{}} --- «что я понял из каждого варианта».
+\end{itemize}
+
+Формула в \texttt{PointerHead.forward}:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+z\PYGZus{}j = (k(h\PYGZus{}opt\PYGZus{}j) · q(h\PYGZus{}decide)) / sqrt(dp)
+p   = softmax(z / T)
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь \texttt{q} и \texttt{k} --- две линейные проекции \texttt{hidden\_size\ →\ 256} (по умолчанию \texttt{-\/-head\_dim\ 256}), \texttt{dp\ =\ 256}, \texttt{T} --- температура. Смещения у проекций есть (стандартный \texttt{nn.Linear}), поэтому параметров примерно \texttt{2\ ×\ (2560\ ×\ 256\ +\ 256)\ ≈\ 1.31M} для Qwen3.5-4B. Это меньше 0.1\% модели.
+
+Важные свойства:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Голова обучается с нуля.} Она не приходит из базы: у Qwen нет понятия «вариант» и «decide». Случайная инициализация + cross-entropy на размеченных вариантах --- это и есть обучение чтению.
+\item
+  \textbf{Температура применяется только в \texttt{eval()}.} В training-режиме \texttt{forward} возвращает сырые логиты; \texttt{self.temperature} делит их только при \texttt{not\ self.training}. Поэтому фит температуры после обучения не искажает loss.
+\item
+  \textbf{\texttt{many()} --- та же формула для батча.} На сервере вопросы нескольких записей собираются в один вызов: \texttt{{[}Q,\ d{]}} decide-состояний, \texttt{{[}sum\ K,\ d{]}} option-состояний и индекс владельца. Это один проход вместо цикла по вопросам.
+\item
+  \textbf{Никакой генерации.} Голова возвращает \texttt{{[}K{]}} логитов; softmax по ним даёт распределение. Максимум --- ответ, остальное --- вероятности.
+\end{itemize}
+
+\section{DecisionModel: packed или rows}
+
+\texttt{DecisionModel} --- обёртка над backbone и головой. У неё два пути forward:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Путь
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делает
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Изоляция
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{forward\_batch} (packed) & Attention-only база, запись ≤ \texttt{SERVE\_MAX\_PACKED} & Одна последовательность, блочная маска & Маской \\
+\texttt{forward\_rows\_batch} (rows) & Гибридная база всегда; attention-only при длинной записи & State + отдельная строка на вопрос & По построению \\
+\end{longtable}
+
+\texttt{rows\_form(encs)} выбирает путь: \texttt{self.hybrid\ or\ any(len(e{[}"ids"{]})\ \textgreater{}\ SERVE\_MAX\_PACKED\ for\ e\ in\ encs)}. Порог \texttt{SERVE\_MAX\_PACKED\ =\ 16\ 384} существует потому, что packed-маска имеет размер \texttt{L\ ×\ L}; на большом числе вопросов она растёт квадратично. Row-форма держит память в пределах одной максимальной строки.
+
+В обучении у row-формы есть режим \texttt{shared\_prefix=True} (\texttt{kev/shared\_prefix.py}): state прогоняется один раз, а ветки продолжают его с градиентами. Это делает full-weight обучение на гибридных базах практичным: без него state пересчитывался бы для каждого вопроса.
+
+Тензорная прогулка для одной записи:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+ids [L=77] → backbone → last\PYGZus{}hidden\PYGZus{}state [77, 2560]
+h\PYGZus{}decide = h[decide\PYGZus{}idx]        → [Q, 2560]
+h\PYGZus{}opts   = h[opt\PYGZus{}idx]           → [sum K, 2560]
+q(h\PYGZus{}decide)                     → [Q, 256]
+k(h\PYGZus{}opts)                       → [sum K, 256]
+logits                          → [K] на вопрос
+softmax(logits / T)             → [K]
+\end{Verbatim}
+\end{kevcodebox}
+
+Для двух записей в батче добавляется измерение \texttt{B}, а строки паддятся до общей длины. Паддинг не меняет скрытые состояния реальных токенов: позиции паддинга идут после реальных и закрыты маской.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не включайте \texttt{output\_hidden\_states=True} на MPS, чтобы «посмотреть слои». Это раздувает память и легко приводит к OOM. Используйте \texttt{hidden()} / \texttt{hidden\_batch()}, которые возвращают только \texttt{last\_hidden\_state}, или работайте на CPU.
+\end{kevcallout}
+
+\section{Почему голова не может быть линейным слоем на \texttt{{[}CLS{]}}}
+
+У decoder-модели нет \texttt{{[}CLS{]}}. Взять среднее по всем токенам или последний токен --- значит потерять границу варианта: «billing» и «not billing» дадут похожие векторы, если усреднить весь текст. Pointer head решает эту проблему структурно: она сравнивает состояние \texttt{\textless{}decide\textgreater{}} с состоянием каждого \texttt{\textless{}/opt\textgreater{}} отдельно, поэтому вариант --- это не позиция в мягком максимуме, а отдельный объект.
+
+Отсюда и ограничение: голова умеет выбирать только из того, что вы перечислили. Если правильного варианта нет, лучший \texttt{z} всё равно получит высокую вероятность. Это не баг головы, а свойство закрытого выбора; лечится none-вариантом и обучением на unknowable (глава 7).
+
+\section{Full-weight вместо LoRA}
+
+\texttt{-\/-full\_ft\ 1} размораживает весь backbone и обучает его вместе с головой. Это другая цена и другой режим:
+
+\begin{itemize}
+\tightlist
+\item
+  веса хранятся в bf16, мастера и моменты --- в fp32 (\texttt{kev/full\_ft.py:\ MasterAdamW});
+\item
+  на нескольких GPU используется FSDP2 (\texttt{torchrun}), head реплицируется;
+\item
+  \texttt{-\/-shared\_prefix} включает state-once обучение для гибридных баз;
+\item
+  \texttt{-\/-length\_sort} и \texttt{-\/-row\_budget} управляют памятью и формой батча;
+\item
+  чекпоинт сохраняется как обычный \texttt{save\_pretrained} backbone, а не адаптер.
+\end{itemize}
+
+Когда full-weight лучше: когда данных много (сотни тысяч записей), домен далеко от базы и LoRA упирается в ёмкость. Когда хуже: когда данных мало --- полный backbone легче переобучить и сложнее откатить. Подробности и числа --- в главе 35.
+
+\section{Что именно учит loss}
+
+Логиты головы --- единственный выход, который видит функция потерь. В \texttt{batch\_loss} для каждого вопроса считается \texttt{question\_loss(z.float(),\ q,\ ...)}: для Choice и Noul --- cross-entropy по логитам, для Score --- RPS (ranked probability score), если задан \texttt{-\/-ord\_w}. Среднее по вопросам записи умножается на \texttt{v.share} (долю вопросов, попавших в эту часть при \texttt{-\/-row\_budget}) и складывается по вариантам батча.
+
+Градиент идёт по цепочке:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+CE или RPS
+  \PYGZhy{}\PYGZgt{} softmax(z)
+  \PYGZhy{}\PYGZgt{} z = k(h\PYGZus{}opt) · q(h\PYGZus{}decide) / sqrt(dp)
+  \PYGZhy{}\PYGZgt{} q, k (обучаемые проекции головы)
+  \PYGZhy{}\PYGZgt{} h\PYGZus{}decide, h\PYGZus{}opt (скрытые состояния)
+  \PYGZhy{}\PYGZgt{} LoRA\PYGZhy{}матрицы в backbone
+\end{Verbatim}
+\end{kevcodebox}
+
+База заморожена, поэтому единственные веса, которые меняются в backbone, --- это \texttt{A} и \texttt{B} адаптера. Голова учится с нуля: у неё нет предобученного понятия «вариант». Практически это значит, что первые шаги обучают в основном голову, а уже потом градиент начинает заметно двигать LoRA. Если выставить слишком маленький \texttt{lr}, голова не успеет выучить чтение; если слишком большой, она переобучится на частые варианты.
+
+Температура в тренировке не применяется. \texttt{PointerHead.forward} делит логиты только при \texttt{not\ self.training}, поэтому CE всегда видит сырые \texttt{z}. Фит температуры --- отдельный пост-хок шаг: он не меняет argmax и не участвует в обучении. Если применить \texttt{T} внутри loss, модель будет оптимизировать уже откалиброванное распределение, и температура перестанет быть независимым параметром.
+
+Дополнительные члены loss включаются флагами и по умолчанию выключены:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Член
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делает
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Статус в Kev
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Permutation KL & \texttt{-\/-perm\_kl}, \texttt{-\/-perm\_frac} & Симметричная KL между распределениями под двумя порядками вариантов & Пробовали; по умолчанию 0 \\
+Anchor KL & \texttt{-\/-anchor\_w} & KL к ответам замороженной базы (\texttt{kev.anchors}) & Пробовали; по умолчанию 0 \\
+RPS для Score & \texttt{-\/-ord\_w} & Учитывает расстояние между уровнями, а не только попадание & Отдельный режим для Score \\
+Label smoothing & \texttt{-\/-label\_smoothing} & Размазывает target по классам & Экран раунда 3; не выпущен \\
+Brier & \texttt{-\/-brier\_w} & Штрафует вероятности, а не только логиты & Экран раунда 3; не выпущен \\
+Focal & \texttt{-\/-focal\_gamma} & Усиливает вклад трудных примеров & Экран раунда 3; не выпущен \\
+\end{longtable}
+
+Permutation KL --- хороший пример того, чего loss не гарантирует. Он штрафует разницу между \texttt{p(z1)} и переставленным \texttt{p(z2)}, но не делает распределение инвариантным по построению: это мягкое ограничение, которое можно перевесить основным CE. Если нужна настоящая инвариантность, её даёт \texttt{option\_isolation} на attention-only базе, а не член loss.
+
+\texttt{permuted\_copy} переставляет варианты и возвращает карту соответствия ключей. \texttt{permutation\_kl} выравнивает распределения по этой карте и считает \texttt{KL(p1\ \textbar{}\textbar{}\ p2)\ +\ KL(p2\ \textbar{}\textbar{}\ p1)}. Если вопрос не Choice или в нём меньше трёх вариантов, пара пропускается: переставлять два варианта бессмысленно, а Noul и Score зависят от порядка.
+
+\section{Параметры и память}
+
+Понимание того, что именно занимает память, помогает не покупать GPU наугад. Числа ниже --- арифметика по конфигурации, а не замеры.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Компонент
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Формула
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Пример для 4B (\texttt{d=2560}, \texttt{r=16}, \texttt{dp=256})
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+База, bf16 & 2 байта на параметр & ≈ 8 ГБ для 4B \\
+База, fp32 & 4 байта на параметр & ≈ 16 ГБ для 4B \\
+LoRA на одну матрицу & \texttt{r\ ×\ (d\_in\ +\ d\_out)} & \texttt{q\_proj}: 16 × 5120 = 81 920 \\
+LoRA, 7 матриц × 32 слоя & ≈ 32 × 7 × 81 920 & ≈ 18.4M параметров \\
+Pointer head & \texttt{2\ ×\ (d\ ×\ dp\ +\ dp)} & 1 311 232 \\
+Full FT, оптимизатор & bf16 веса + fp32 мастер + 2 момента & ≈ 14 байт на параметр \\
+\end{longtable}
+
+Для 9B карточка модели называет 45.4M обучаемых параметров при \texttt{r=16} и целях \texttt{all} --- разница с оценкой для 4B объясняется большим \texttt{d} и проекциями DeltaNet. Голова остаётся около миллиона: её размер зависит от \texttt{hidden\_size} базы и \texttt{-\/-head\_dim}, но не от числа слоёв.
+
+Full-weight обучение добавляет к весам fp32-мастера и два момента AdamW. Для 4B это \texttt{4e9\ ×\ 14\ ≈\ 56\ ГБ} до активаций; для 27B --- \texttt{27e9\ ×\ 14\ ≈\ 378\ ГБ}, что не помещается в одну GPU и требует FSDP2. Поэтому \texttt{-\/-full\_ft\ 1} на 27B запускают через \texttt{torchrun} на нескольких H200, а не на одной карте.
+
+LoRA-обучение укладывается в одну GPU гораздо легче: bf16-база 8 ГБ для 4B, адаптер и голова --- десятки мегабайт, остальное --- активации. Именно поэтому delta-обучение на одной карте --- основной практический путь.
+
+Отдельно стоит prefix cache. На сервере он хранит для каждого state ключи/значения внимания и состояния DeltaNet. Комментарий в \texttt{kev/model.py} оценивает одно состояние в 2 200 токенов для Kev-27B примерно в 0.3 ГБ. Четыре таких состояния --- это больше гигабайта, который надо вычесть из запаса GPU при планировании.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{lora\_alpha\ =\ 2\ *\ r} --- не косметика. Эффективный масштаб поправки равен \texttt{alpha\ /\ r}, то есть 2. Если вы уменьшите \texttt{r} с 16 до 8, оставив \texttt{alpha} равным \texttt{2r}, масштаб останется 2 и сравнение будет честным. Если же зафиксировать \texttt{alpha=32} и поменять \texttt{r}, изменится и масштаб, и вы будете сравнивать не ранг, а амплитуду адаптера.
+\end{kevcallout}
+
+\section{Активации и gradient checkpointing}
+
+Веса --- не единственная память. На трейне PyTorch хранит активации всех слоёв, чтобы посчитать градиент. Их объём растёт линейно с числом слоёв, длиной последовательности и размером батча. Поэтому модель, которая в bf16 занимает 8 ГБ, может не поместиться в 24 ГБ при батче из 8 длинных записей.
+
+Три рычага:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Рычаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делает
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Цена
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-checkpointing\ 1} & Пересчитывает активации на backward вместо хранения & Медленнее, но заметно меньше памяти \\
+\texttt{-\/-batch} / \texttt{-\/-accum} & Меньше записей за проход, больше шагов накопления & Тот же эффективный батч, больше времени \\
+\texttt{-\/-row\_budget} & Делит запись на части по бюджету токенов & Только для full-weight и без \texttt{-\/-perm\_kl}/\texttt{-\/-anchor\_w} \\
+\end{longtable}
+
+\texttt{-\/-checkpointing\ 1} включает \texttt{gradient\_checkpointing\_enable} на backbone. Это стандартный компромисс: память падает, время шага растёт, математика не меняется. Для LoRA на 4B он часто не нужен, для full-weight на 27B --- почти обязателен.
+
+\texttt{-\/-length\_sort\ 1} решает другую проблему: если в батче одна запись на 6 000 токенов и семь по 200, паддинг раздувает проход до 6 000 для всех. Сортировка по длине собирает микробатчи из близких по размеру записей, и GPU не простаивает на паддинге.
+
+\texttt{-\/-batch} --- это число записей, а не токенов. Две записи по 6 000 токенов и восемь по 200 --- одинаковый \texttt{-\/-batch}, но разная память. Планируйте бюджет по \texttt{max\_packed} и реальным длинам, а не по числу записей.
+
+\section{Что проверить перед обучением}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Совпадение базы и ревизии.} \texttt{-\/-init\_from} сравнивает \texttt{base}, \texttt{base\_revision}, \texttt{lora}, \texttt{head\_dim}, \texttt{option\_isolation}, \texttt{special\_embeddings}, \texttt{weights}. Несовпадение --- ошибка до загрузки, а не «наполовину загруженная модель».
+\item
+  \textbf{Совпадение целей LoRA.} Если чекпоинт обучен с \texttt{all}, а вы стартуете с \texttt{-\/-lora\_targets\ dense}, набор тензоров не совпадёт, и \texttt{warm\_start} скажет, каких ключей не хватает.
+\item
+  \textbf{Режим температуры.} В трейне \texttt{T=1}; фит температуры --- отдельный шаг после обучения.
+\item
+  \textbf{dtype.} Тренировка по умолчанию fp32; \texttt{-\/-dtype\ bf16} --- autocast, \texttt{-\/-weights\_dtype\ bf16} --- хранение весов. Это разные флаги, и путать их нельзя.
+\item
+  \textbf{Размер головы.} \texttt{-\/-head\_dim} должен совпадать с чекпоинтом; иначе \texttt{head.pt} не загрузится.
+\end{enumerate}
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  База Qwen3.5 гибридная: 24 слоя DeltaNet и 8 слоёв внимания у 4B; рекуррентные слои не уважают packed-маску.
+\item
+  LoRA обучает низкоранговые поправки к выбранным проекциям; \texttt{all} включает DeltaNet, \texttt{dense} --- нет.
+\item
+  Pointer head --- две линейные проекции и скалярное произведение; около 1.3M параметров для 4B, обучается с нуля.
+\item
+  \texttt{\textless{}decide\textgreater{}} --- query, \texttt{\textless{}/opt\textgreater{}} --- keys; ответ читается из скрытых состояний, а не генерируется.
+\item
+  Packed-форма для attention-only, row-форма для гибридных баз и длинных записей; изоляция в row-форме точная по построению.
+\item
+  Температура применяется только в eval и не меняет argmax.
+\item
+  Full-weight --- отдельный режим с fp32-мастерами, FSDP2 и своей ценой.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Посчитайте число параметров pointer head для hidden size 2560 и \texttt{head\_dim} 128, 256, 512. Как меняется ёмкость и стоимость?
+\item
+  Объясните, почему \texttt{softmax} по логитам головы не зависит от длины state. Что произойдёт с вероятностями, если добавить ещё 20 нерелевантных вариантов?
+\item
+  Сравните \texttt{lora\_targets=all} и \texttt{dense} на маленьком наборе. Какие слои дают больший вклад в accuracy, а какие --- в переобучение?
+\item
+  Найдите в \texttt{kev/model.py} условие, при котором выбирается row-форма. При какой длине packed-записи она включится для attention-only базы?
+\item
+  Постройте тензоры для записи из главы 10: \texttt{{[}77,\ 2560{]}}, \texttt{{[}2,\ 2560{]}}, \texttt{{[}5,\ 2560{]}}. Какой формы будет \texttt{logits} для каждого вопроса?
+\item
+  Загрузите чекпоинт с \texttt{-\/-head\_dim\ 128}, если он обучен с 256. Какая ошибка произойдёт и на каком шаге?
+\item
+  Объясните, почему температура не применяется в training-режиме. Что сломается, если применять её всегда?
+\end{enumerate}

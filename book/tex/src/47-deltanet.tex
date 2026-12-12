@@ -1,0 +1,215 @@
+Когда в главе 5 и 10 мы говорили, что hybrid backbone Qwen3.5 ломает packed block-causal mask, это звучало как инженерная деталь. На самом деле это следствие архитектуры. Чтобы понять, почему Kev переключается в row form, нужно увидеть разницу между обычным attention, RNN-подобным состоянием и linear attention / DeltaNet.
+
+Эта глава даёт интуицию, достаточную для чтения кода и архитектурных решений Kev/Qwen. Это не полный курс по sequence models.
+
+\section{Обычный attention: смотреть на весь контекст}
+
+В self-attention каждый токен строит query \(q_t\), а память представлена ключами и значениями всех предыдущих токенов \(k_i, v_i\).
+
+\begin{kevformula}{Scaled dot-product attention}
+\[
+\mathrm{Attn}(q_t, K, V) = \sum_{i \le t} \alpha_{ti} v_i, \qquad
+\alpha_{ti} = \mathrm{softmax}_i\!\left(\frac{q_t k_i^T}{\sqrt{d}}\right)
+\]
+\kevformulanote{Символы: \(q_t\) --- запрос текущего токена, \(k_i,v_i\) --- ключ/значение токена \(i\), \(\alpha_{ti}\) --- вес внимания. Чтение: токен \(t\) смотрит на прошлые токены и берёт взвешенную сумму значений. Свойство: можно точно запретить/разрешить связи маской (например block-causal mask). Цена: память и/или вычисления растут с длиной контекста.}
+\end{kevformula} Для decision-модели это удобно: можно собрать packed запись и маской сказать «q2 не видит q1».
+
+\section{RNN: состояние вместо истории}
+
+Классическая RNN хранит не все прошлые токены, а сжатое состояние \(h_t\):
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+h\PYGZus{}0 = 0
+h\PYGZus{}t = f(h\PYGZus{}\PYGZob{}t\PYGZhy{}1\PYGZcb{}, x\PYGZus{}t)
+y\PYGZus{}t = g(h\PYGZus{}t)
+\end{Verbatim}
+\end{kevcodebox}
+
+Плюс: на каждый новый токен нужна фиксированная по размеру память состояния. Минус: всё прошлое сжато в один вектор/матрицу состояния, модель может забывать детали.
+
+LSTM/GRU улучшают это gates (воротами), но принцип тот же: есть переносимое состояние, которое обновляется по шагам.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+RNN/LSTM/GRU:            Attention:
+x1 \PYGZhy{}\PYGZgt{} h1                 x1 x2 x3 x4
+x2 \PYGZhy{}\PYGZgt{} h2                 \PYGZbs{}  \PYGZbs{}  |  /
+x3 \PYGZhy{}\PYGZgt{} h3                  \PYGZbs{}  \PYGZbs{} | /
+x4 \PYGZhy{}\PYGZgt{} h4                   \PYGZhy{}\PYGZgt{} attention weights \PYGZhy{}\PYGZgt{} output
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Linear attention: попытка получить лучшее из двух миров}
+
+Linear attention переписывает attention так, чтобы не хранить все пары токен-к-токену, а накапливать состояние. Интуитивно:
+
+\begin{itemize}
+\tightlist
+\item
+  обычный attention: «для каждого запроса пересмотри всю историю»;
+\item
+  linear/recurrent attention: «обнови состояние истории и отвечай из него».
+\end{itemize}
+
+Упрощённая форма (без деталей нормализации/ядер):
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+S\PYGZus{}t = S\PYGZus{}\PYGZob{}t\PYGZhy{}1\PYGZcb{} + phi(k\PYGZus{}t) v\PYGZus{}t\PYGZca{}T
+out\PYGZus{}t = S\PYGZus{}t * phi(q\PYGZus{}t)
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь \(S_t\) --- матрица состояния. Это даёт O(1) память на токен по длине контекста (состояние фиксированного размера), но точность доступа к произвольному старому факту может быть хуже, чем у полного attention.
+
+\section{Delta rule и DeltaNet}
+
+DeltaNet (и его gated-варианты) можно понимать как RNN/linear-attention слой с правилом обновления состояния «исправь то, что уже хранится».
+
+Интуиция delta rule:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+состояние \PYGZlt{}\PYGZhy{} состояние + поправка на ошибку прогноза по текущему key/value
+\end{Verbatim}
+\end{kevcodebox}
+
+То есть слой не просто добавляет новую информацию, а пытается переписать часть состояния более аккуратно. Gated DeltaNet добавляет gates (сколько забыть/обновить), что делает обновление управляемым.
+
+По материалам о Qwen3.5 (официальная карточка/README и обзоры архитектуры, включая разборы на Habr), семейство Qwen3.5 использует гибрид \textbf{Gated DeltaNet + Gated Attention}: обычно 3 линейных/DeltaNet слоя на 1 полный attention слой (соотношение 3:1), с GQA и RoPE на attention-слоях. Это снижает стоимость длинного контекста и KV cache.
+
+Практический смысл для Kev:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Архитектурный блок
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как читает контекст
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что легко контролировать маской
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Full attention & Явно обращается к прошлым токенам & Можно запретить конкретные key positions \\
+Gated DeltaNet / linear attention & Обновляет внутреннее состояние по последовательности & Маской attention нельзя «стереть» уже попавшее в state \\
+\end{longtable}
+
+\section{Почему hybrid ломает packed block-causal mask}
+
+Packed запись Kev содержит несколько вопросов:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[state] [q1 ...] [q2 ...]
+\end{Verbatim}
+\end{kevcodebox}
+
+Для full attention мы можем замаскировать \texttt{q2\ -\textgreater{}\ q1}. Но recurrent/DeltaNet слой всё равно пройдёт по токенам в порядке последовательности и обновит своё состояние, когда увидит \texttt{q1}. К моменту \texttt{q2} это состояние уже изменено.
+
+Поэтому packed mask «честная» только там, где чтение контекста реально контролируется attention mask. Для hybrid Qwen3.5 Kev выбирает row form:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+row 1: [state] [q1]
+row 2: [state] [q2]
+\end{Verbatim}
+\end{kevcodebox}
+
+Q2 физически не проходит через q1. Цена --- повторный прогон state.
+
+В коде Kev это решение явное:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{rows\PYGZus{}form}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} Hybrid backbone (Gated DeltaNet) не может честно выполнить packed block\PYGZhy{}causal mask.}
+    \PYG{c+c1}{\PYGZsh{} Тогда каждый вопрос прогоняется отдельной causal row: state + question branch.}
+    \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{hybrid} \PYG{o+ow}{or} \PYG{n+nb}{max}\PYG{p}{(}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{e}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)} \PYG{k}{for} \PYG{n}{e} \PYG{o+ow}{in} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{,} \PYG{n}{default}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{SERVE\PYGZus{}MAX\PYGZus{}PACKED}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Trade-off: скорость/контекст vs изоляция}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Форма
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Плюс
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Минус
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда Kev использует
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Packed + block-causal mask & Один проход по state для всех вопросов & Требует attention-only семантику маски & Attention-only backbone, короткий packed запрос \\
+Row form (\texttt{state+q}) & Корректная изоляция для hybrid/DeltaNet & State считается повторно & Hybrid backbone (Qwen3.5), длинные запросы \\
+Prefix cache + rows & Меньше повторов по state & Сложнее serving-код & Serving runtime, когда backend это поддерживает \\
+\end{longtable}
+
+Для длинных состояний повтор state дорог, поэтому в serving есть prefix cache. Но корректность важнее микро-оптимизации: если архитектура не умеет честно маскировать ветки, packed путь нельзя использовать.
+
+\section{Как читать архитектуру Qwen3.5 в документации}
+
+Когда будете читать карточку модели/конфиг Qwen3.5, ищите поля:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{layer\_types} / наличие \texttt{linear\_attention} --- признак hybrid;
+\item
+  соотношение full attention к linear attention (часто 1:3);
+\item
+  \texttt{max\_position\_embeddings} / RoPE параметры;
+\item
+  размерности attention heads (\texttt{num\_attention\_heads}, \texttt{num\_key\_value\_heads}, \texttt{head\_dim});
+\item
+  текстовая/мультимодальная конфигурация (\texttt{text\_config}, \texttt{vision\_config}).
+\end{itemize}
+
+Для Kev важен текстовый backbone: decision-модель использует скрытые состояния токенов, а не генерацию.
+
+\section*{Источники для этой главы}
+
+\begin{itemize}
+\tightlist
+\item
+  Habr: «Вышли младшие модели Qwen-3.5 --- и 9B-версия обходит ИИ в 13 раз крупнее» (про гибрид Gated DeltaNet + Gated Attention, 3:1), https://habr.com/ru/amp/publications/1005612/
+\item
+  Habr: «Qwen 3.5 Medium --- серия средних моделей\ldots» (hybrid Gated Delta Networks + sparse MoE), https://habr.com/ru/articles/1003280/
+\item
+  Qwen3.5 Model Card (Hugging Face): https://huggingface.co/Qwen/Qwen3.5-4B-Base
+\item
+  Обзор linear attention / DeltaNet: https://llmanatomy.com/learn/linear-attention
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Почему обычная causal mask не решает проблему cross-question leakage?
+\item
+  Почему mask attention не «откатывает» состояние DeltaNet?
+\item
+  В каком случае row form будет дороже packed mask, но всё равно обязателен?
+\item
+  Какие поля в конфиге Qwen3.5 подскажут, что модель hybrid?
+\item
+  Придумайте бенчмарк, который поймает ошибку «packed mask использовали на hybrid backbone».
+\end{enumerate}

@@ -1,0 +1,381 @@
+Модель отвечает \texttt{billing} с вероятностью 0.93. Можно ли автоматически направить тикет в биллинг? Ответ зависит не только от accuracy, но и от того, что означает это \texttt{0.93}. Если среди всех ответов, где модель сказала «примерно 0.9», ошибка случается в 30\% случаев, вероятность не калибрована и автоматизация будет дорогой. Если ошибка случается примерно в 10\% --- с числом уже можно работать.
+
+Для decision-модели этот вопрос практичнее, чем «какая у неё accuracy». Accuracy показывает долю правильных argmax-ответов. Калибровка показывает, можно ли доверять самому числу вероятности. Селекция показывает, сколько решений модель может взять на себя при заданном бюджете ошибок. В Kev эти три слоя связаны кодом в \texttt{kev/metrics.py} и сценарием \texttt{scripts/calibrate\_checkpoint.py}.
+
+\section{Что именно оцениваем}
+
+У каждой строки прогона (\texttt{row}) есть как минимум предсказанное распределение \texttt{p}, правильная метка \texttt{label}, тип вопроса и метаданные источника. В \texttt{kev/benchmark.py} такие строки собираются в \texttt{rows.json}; агрегированный отчёт пишется в \texttt{report.json}.
+
+Для бинарного/многоклассового решения полезно различать четыре вопроса:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Вопрос
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Метрика
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что означает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Часто ли верен top-1 ответ? & \texttt{acc} & Доля случаев, где \texttt{argmax(p)\ ==\ label} \\
+Насколько хороши сами вероятности? & \texttt{Brier}, \texttt{NLL} & Штраф за уверенность в неверном ответе и за неуверенность в верном \\
+Совпадают ли вероятности с частотами? & \texttt{ECE} & Средний разрыв между confidence и accuracy по бинам \\
+Сколько решений можно автоматизировать? & \texttt{coverage@error}, \texttt{AURC} & Селективное качество при бюджете ошибок \\
+\end{longtable}
+
+Это разные вопросы. Модель может стать лучше по Brier/NLL после температурного скейлинга, но accuracy при этом не изменится: температура делит логиты на положительную константу и не меняет argmax.
+
+\begin{kevcallout}{Практика}{practice}
+Для продакшен-порога смотрите не только на accuracy. Минимальный набор для decision-модели: \texttt{acc}, \texttt{Brier} или \texttt{NLL}, \texttt{ECE}, \texttt{confident\_error\_rate}, \texttt{coverage@error}.
+\end{kevcallout}
+
+\section{ECE, Brier и NLL}
+
+Пусть для вопроса есть распределение \(p = (p_1, ..., p_K)\) и правильный класс \(y\).
+
+\textbf{NLL} (negative log-likelihood) штрафует вероятность правильного класса:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+NLL = \PYGZhy{}log(p\PYGZus{}y)
+\end{Verbatim}
+\end{kevcodebox}
+
+Если модель дала правильному классу 0.99, NLL мал. Если 0.01 --- большой. NLL особенно чувствителен к уверенным ошибкам.
+
+\textbf{Brier score} для многоклассового случая в \texttt{kev/metrics.py} считается как сумма квадратов отклонений от one-hot вектора:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+Brier = sum\PYGZus{}i (p\PYGZus{}i \PYGZhy{} 1[i == y])\PYGZca{}2
+\end{Verbatim}
+\end{kevcodebox}
+
+Чем меньше, тем лучше. Brier мягче NLL на экстремальных ошибках и удобен как «общая» оценка вероятностного качества.
+
+\textbf{ECE} (Expected Calibration Error) --- эвристика по бинам уверенности. В \texttt{metrics.ece()} confidence бьётся на 10 равных интервалов. Для каждого непустого бина считается разница между средней уверенностью и средней точностью:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+ECE = sum\PYGZus{}b (|B\PYGZus{}b| / N) * |acc(B\PYGZus{}b) \PYGZhy{} conf(B\PYGZus{}b)|
+\end{Verbatim}
+\end{kevcodebox}
+
+ECE полезен, но груб: он зависит от числа бинов, мало чувствителен к редким ошибкам и может выглядеть хорошим при плохой разрешающей способности. Поэтому в Kev ECE не используется одна.
+
+В коде \texttt{metrics.metrics()} возвращает, среди прочего, \texttt{nll}, \texttt{acc}, \texttt{ece}, \texttt{brier}, \texttt{mean\_conf}, \texttt{confident\_error\_rate}, \texttt{coverage\_at\_5pct\_error}, \texttt{coverage\_at\_1pct\_error}, \texttt{aurc}, \texttt{confidence\_bias} и срезы по top-бинам (\texttt{0.9}, \texttt{0.95}, \texttt{0.99}).
+
+\section{Reliability diagram на рабочем примере}
+
+Reliability diagram (диаграмма надёжности) отвечает на вопрос: «когда модель говорит 80\%, как часто она права?». В идеале точки лежат на диагонали.
+
+Ниже --- иллюстративный пример отчёта по валидационной выборке. Числа учебные: они показывают, как читать таблицу, а не публикуют результат конкретного checkpoint-а.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.1667}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2222}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2222}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2222}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.1667}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Бин confidence
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Средняя confidence
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Фактическая accuracy
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+N в бине
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Комментарий
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+0.50--0.60 & 0.55 & 0.53 & 120 & Почти калибровано \\
+0.60--0.70 & 0.66 & 0.60 & 180 & Лёгкая переуверенность \\
+0.70--0.80 & 0.75 & 0.64 & 210 & Переуверенность \\
+0.80--0.90 & 0.85 & 0.71 & 260 & Опасная зона для авто-решений \\
+0.90--1.00 & 0.94 & 0.76 & 300 & Уверенные ошибки \\
+\end{longtable}
+
+По такой таблице видно главное: модель систематически переуверена в верхних бинах. Если выставить порог автоматизации \texttt{p\ \textgreater{}=\ 0.9}, система будет брать много решений, но ошибаться гораздо чаще, чем обещает число 0.94.
+
+Можно посчитать грубый вклад в ECE:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+ECE \PYGZti{}= (120/1070)*|0.53\PYGZhy{}0.55| + (180/1070)*|0.60\PYGZhy{}0.66| + ... + (300/1070)*|0.76\PYGZhy{}0.94|
+    \PYGZti{}= 0.089
+\end{Verbatim}
+\end{kevcodebox}
+
+Это учебная арифметика по округлённым числам. В реальном отчёте используйте \texttt{metrics.ece()} или \texttt{report.json}, а не ручной подсчёт.
+
+\section{Temperature scaling}
+
+Самый простой пост-хок метод калибровки --- temperature scaling. Логиты делятся на положительную температуру \(T\) перед softmax:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+p\PYGZus{}i(T) = exp(z\PYGZus{}i / T) / sum\PYGZus{}j exp(z\PYGZus{}j / T)
+\end{Verbatim}
+\end{kevcodebox}
+
+Смысл параметра:
+
+\begin{longtable}[]{@{}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedleft
+Температура
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Эффект
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда типична
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{T\ =\ 1.0} & Сырые логиты модели & Базовое состояние \\
+\texttt{T\ \textgreater{}\ 1.0} & Распределение мягче, confidence ниже & Модель переуверена \\
+\texttt{T\ \textless{}\ 1.0} & Распределение резче, confidence выше & Модель недоуверена (редко для современных LLM-классификаторов) \\
+\end{longtable}
+
+В Kev температура живёт прямо в pointer-голове (\texttt{kev/model.py:\ PointerHead}). В режиме \texttt{eval()} голова делит logits на \texttt{self.temperature}, если она не равна 1.0. В training-режиме температура не применяется: это позволяет фитить \(T\) после обучения и не ломать смысл training loss.
+
+Практические следствия:
+
+\begin{itemize}
+\tightlist
+\item
+  argmax не меняется, значит accuracy не меняется;
+\item
+  NLL/Brier/ECE могут улучшиться;
+\item
+  одна температура не обязана одинаково хорошо калибровать все типы задач.
+\end{itemize}
+
+\begin{kevcallout}{Ловушка}{trap}
+Не путайте temperature scaling с «температурой генерации» у LLM. Здесь нет сэмплирования токенов. Температура влияет только на форму распределения по заранее заданным вариантам.
+\end{kevcallout}
+
+\section{Как Kev фитит температуру}
+
+Скрипт \texttt{scripts/calibrate\_checkpoint.py} делает две вещи: пишет температуру в \texttt{head.pt} и печатает отчёт о калибровке.
+
+Команда из репозитория:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }scripts/calibrate\PYGZus{}checkpoint.py\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/\PYGZlt{}run\PYGZgt{}/checkpoint\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}rows\PYG{+w}{ }runs/\PYGZlt{}run\PYGZgt{}/development/rows.json\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYG{o}{[}\PYGZhy{}\PYGZhy{}transfer\PYG{+w}{ }runs/\PYGZlt{}run\PYGZgt{}/transfer/rows.json\PYG{o}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+Важные детали реализации:
+
+\begin{itemize}
+\tightlist
+\item
+  фит выполняется только на in-distribution development rows (\texttt{scored\_rows()} берёт clean-варианты и исключает \texttt{unknowable});
+\item
+  \texttt{-\/-transfer} используется только для отчёта, не для подбора температуры;
+\item
+  температура подбирается функцией \texttt{fit\_temperature()} из \texttt{kev/metrics.py};
+\item
+  метод по умолчанию для релизной калибровки описан в \texttt{TEMPERATURE\_FIT\_METHOD}: минимум micro mean NLL по лог-сетке из 121 точки на диапазоне \texttt{0.25..4};
+\item
+  результат записывается в \texttt{head.pt{[}"temperature"{]}}; cross-validation отчёт сохраняется в \texttt{head.pt{[}"temperature\_fit"{]}{[}"cross\_validation"{]}}.
+\end{itemize}
+
+\texttt{head.pt} --- каноническое место для температуры. \texttt{kev.checkpoint.write\_meta/read\_meta} и все загрузчики используют его; вручную переносить температуру по README или заметкам нельзя.
+
+Проверка после калибровки простая: accuracy до и после должна совпасть, а Brier/ECE/NLL/confident-error-rate --- измениться в ожидаемую сторону.
+
+\section{OOF, group-disjoint CV и workload calibration}
+
+In-sample фит температуры легко переоценить: вы подбираете \(T\) на тех же строках, на которых потом смотрите отчёт. Поэтому Kev считает out-of-fold (OOF) оценку.
+
+\texttt{cross\_validated\_temperature()} делает group-disjoint CV:
+
+\begin{itemize}
+\tightlist
+\item
+  строки группируются по \texttt{(source,\ group)}, чтобы родственные записи не утекали между train/test фолдами;
+\item
+  в каждом фолде температура фитится на остальных фолдах;
+\item
+  на held-out фолде строятся tempered rows;
+\item
+  итоговый отчёт сравнивает raw и OOF по ECE/Brier/NLL и даёт bootstrap-интервал для дельты.
+\end{itemize}
+
+Это особенно важно для decision-наборов, где один исходный объект может породить несколько вопросов или вариантов. Если не держать группу целиком в одном фолде, оценка калибровки будет оптимистичной.
+
+\texttt{kev.calibrate} добавляет ещё один практический сценарий --- workload calibration. Он сравнивает:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{raw} --- как есть;
+\item
+  \textbf{shipped} --- с температурой, записанной в checkpoint;
+\item
+  \textbf{workload in-sample} --- \(T\), подобранная на ваших workload-строках;
+\item
+  \textbf{workload CV OOF} --- OOF-оценка для workload-specific температуры.
+\end{itemize}
+
+Такой отчёт нужен, когда вы деплоите общий checkpoint на узком домене. Общая температура может быть честной в среднем и плохой на вашем workload.
+
+\section{Coverage@error, AURC и порог по стоимости}
+
+Selective prediction отвечает на вопрос: «какую долю решений модель может взять на себя, если ошибки дороже ручной обработки?»
+
+В \texttt{kev/metrics.py} это реализовано так:
+
+\begin{itemize}
+\tightlist
+\item
+  строки сортируются по confidence;
+\item
+  рассматриваются только пороги на границах tie-групп (одинаковая confidence не разрезается произвольно);
+\item
+  для каждого префикса считается coverage и risk;
+\item
+  \texttt{coverage\_at\_error(conf,\ correct,\ budget)} возвращает максимальную coverage, при которой empirical error \textless= budget;
+\item
+  \texttt{area\_under\_risk\_coverage()} даёт AURC --- интеграл риска по coverage.
+\end{itemize}
+
+Порог можно выбирать не только по error budget, но и по стоимости. Простой пример:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Параметр
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Значение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Смысл
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Стоимость авто-ошибки \(C_{ae}\) & 100 & Неверный авто-ответ: возврат, штраф, эскалация \\
+Стоимость ручной обработки \(C_h\) & 10 & Оператор смотрит тикет \\
+Бюджет риска & \(C_h / C_{ae} = 0.1\) & Автоматизируем только если риск \textless= 10\% \\
+\end{longtable}
+
+Допустим, на валидации получилась такая картина (иллюстрация):
+
+\begin{longtable}[]{@{}rrr@{}}
+\toprule\noalign{}
+Порог confidence & Coverage & Error rate среди принятых \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+0.95 & 0.18 & 0.03 \\
+0.90 & 0.35 & 0.07 \\
+0.85 & 0.52 & 0.12 \\
+0.80 & 0.68 & 0.18 \\
+\end{longtable}
+
+При бюджете 10\% разумный порог --- 0.90, а не 0.85. Порог 0.85 даёт больше automation coverage, но уже нарушает экономический бюджет.
+
+Полезно фиксировать это как policy-объект:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}question\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}metric\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}coverage\PYGZus{}at\PYGZus{}error\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}error\PYGZus{}budget\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.10}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}threshold\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.90}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}fallback\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}human\PYGZus{}review\PYGZdq{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Конкретный threshold всегда зависит от вашего workload, стоимости ошибок и качества калибровки.
+
+\section{Что смотреть в отчёте Kev}
+
+\texttt{report.json}, который пишет \texttt{kev.benchmark}, содержит не только accuracy. Для калибровки особенно полезны:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Зачем смотреть
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{acc}, \texttt{brier}, \texttt{nll}, \texttt{ece} & Общая точность и вероятность \\
+\texttt{mean\_conf}, \texttt{confidence\_bias} & Средняя уверенность и знак пере/недоуверенности \\
+\texttt{confident\_error\_rate} & Доля уверенных ошибок \\
+\texttt{accuracy\_at\_0\_9} / \texttt{coverage\_at\_0\_9} & Что происходит в верхнем confidence-бине \\
+\texttt{coverage\_at\_5pct\_error}, \texttt{coverage\_at\_1pct\_error} & Сколько можно автоматизировать при жёстком бюджете \\
+\texttt{aurc} & Сводная selective-prediction метрика \\
+\texttt{selective{[}"0.5"{]}}, \texttt{selective{[}"0.8"{]}} & Качество на верхних 50\%/80\% по confidence \\
+\texttt{by\_type}, \texttt{by\_source} & Где именно ломается калибровка \\
+\end{longtable}
+
+Если видите высокий \texttt{acc}, но плохой \texttt{coverage\_at\_5pct\_error}, модель может быть полезна как ассистент, но плоха как автоматический решатель. Если высокий \texttt{coverage\_at\_0\_9} и высокий \texttt{confident\_error\_rate}, порог 0.9 опасен.
+
+\section{Частые ошибки калибровки}
+
+\textbf{Фитить температуру на test.} Test/locked partitions --- одноразовые. Температура подбирается на development/calibration данных.
+
+\textbf{Смешивать записи одного объекта между фолдами.} Для OOF нужен group-disjoint split; иначе температура подгоняется под утечки.
+
+\textbf{Смотреть только на ECE.} ECE может скрывать редкие уверенные ошибки. Всегда проверяйте confident-error и selective metrics.
+
+\textbf{Переносить температуру между доменами без проверки.} Температура checkpoint-а --- хорошее дефолтное значение, но для нового workload нужен \texttt{kev.calibrate}.
+
+\textbf{Исправлять плохие logits одной температурой.} Temperature scaling не меняет ranking внутри одного вопроса. Если модель систематически предпочитает неверный вариант, нужна другая модель, данные или обучение.
+
+\begin{kevcallout}{Под капотом}{accent}
+В Kev «сырые» и «сервируемые» вероятности различаются явно: \texttt{KEV\_TEMPERATURE=1.0} возвращает raw logits-поведение, а \texttt{head.pt{[}"temperature"{]}} --- калиброванный режим. Это полезно при отладке: вы можете отдельно сравнить качество ранжирования и качество вероятностей.
+\end{kevcallout}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите таблицу надёжности из раздела 6.3 и пересчитайте ECE вручную. Как изменится результат, если объединить первые два бина?
+\item
+  На 20 своих примерах соберите \texttt{rows.json} через \texttt{kev.benchmark} или свой eval-путь. Посчитайте \texttt{accuracy\_at\_0\_9} и \texttt{confident\_error\_rate}. Есть ли у вас уверенные ошибки?
+\item
+  Подберите стоимость авто-ошибки и ручной проверки для своей задачи. Какой error budget получается? Какой порог confidence ему соответствует на ваших данных?
+\item
+  Сравните raw и shipped температуру через \texttt{kev.calibrate\ -\/-rows\ rows.json}. Изменились ли accuracy, Brier, ECE, coverage@5\%? Объясните, почему одни метрики изменились, а другие нет.
+\item
+  Постройте мысленный пример, где accuracy выросла после переобучения, а selective automation стала хуже. Какие поля отчёта это покажут?
+\end{enumerate}

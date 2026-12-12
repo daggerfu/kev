@@ -1,0 +1,304 @@
+В предыдущей главе Tev выглядел как простой контракт. Здесь разберём, как этот контракт реализован в репозитории \texttt{togethercomputer/tev1} (ревизия \texttt{1dde778}) и как из него собирается обучающий пайплайн.
+
+Главные файлы:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{examples/decide.py} --- inference: валидация входа, сборка payload, вызов API, разбор ответа;
+\item
+  \texttt{examples/train\_together.py} --- preview/launch fine-tuning job;
+\item
+  \texttt{build\_dataset.py} --- сборка JSONL-датасета из источников.
+\end{itemize}
+
+\section{\texttt{decide.py}: минимальный production-shaped клиент}
+
+\texttt{decide.py} намеренно написан на стандартной библиотеке Python. Это полезно для учебного репозитория: легко читать и запускать.
+
+\subsection*{Валидация payload}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} /tmp/tev1/examples/decide.py (фрагмент с комментариями)}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{payload}\PYG{p}{(}\PYG{n}{record}\PYG{p}{,} \PYG{n}{model}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} 1) Проверяем обязательные поля контракта.}
+    \PYG{k}{for} \PYG{n}{field} \PYG{o+ow}{in} \PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{question}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{:}
+        \PYG{k}{if} \PYG{n}{field} \PYG{o+ow}{not} \PYG{o+ow}{in} \PYG{n}{record}\PYG{p}{:}
+            \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Missing }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{field}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{n}{options} \PYG{o}{=} \PYG{n}{record}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+    \PYG{c+c1}{\PYGZsh{} 2) Ограничиваем число вариантов (A..X =\PYGZgt{} максимум 24).}
+    \PYG{k}{if} \PYG{o+ow}{not} \PYG{n+nb}{isinstance}\PYG{p}{(}\PYG{n}{options}\PYG{p}{,} \PYG{n+nb}{list}\PYG{p}{)} \PYG{o+ow}{or} \PYG{o+ow}{not} \PYG{l+m+mi}{2} \PYG{o}{\PYGZlt{}}\PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)} \PYG{o}{\PYGZlt{}}\PYG{o}{=} \PYG{l+m+mi}{24}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Supply 2–24 options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{k}{if} \PYG{n+nb}{any}\PYG{p}{(}\PYG{o+ow}{not} \PYG{n+nb}{isinstance}\PYG{p}{(}\PYG{n}{o}\PYG{p}{,} \PYG{n+nb}{dict}\PYG{p}{)} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{options}\PYG{p}{)}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Each option must be an object}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{c+c1}{\PYGZsh{} 3) Метки должны идти подряд: A,B,C,...}
+    \PYG{k}{if} \PYG{p}{[}\PYG{n}{o}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{options}\PYG{p}{]} \PYG{o}{!=} \PYG{n+nb}{list}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ABCDEFGHIJKLMNOPQRSTUVWX}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{[}\PYG{p}{:}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)}\PYG{p}{]}\PYG{p}{)}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Use consecutive unique labels A–X}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{c+c1}{\PYGZsh{} 4) У каждого option есть непустые key/description.}
+    \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{options}\PYG{p}{:}
+        \PYG{k}{if} \PYG{n+nb}{any}\PYG{p}{(}\PYG{o+ow}{not} \PYG{n+nb}{isinstance}\PYG{p}{(}\PYG{n}{o}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{n}{k}\PYG{p}{)}\PYG{p}{,} \PYG{n+nb}{str}\PYG{p}{)} \PYG{o+ow}{or} \PYG{o+ow}{not} \PYG{n}{o}\PYG{p}{[}\PYG{n}{k}\PYG{p}{]}\PYG{o}{.}\PYG{n}{strip}\PYG{p}{(}\PYG{p}{)}
+               \PYG{k}{for} \PYG{n}{k} \PYG{o+ow}{in} \PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{key}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{description}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{p}{:}
+            \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Each option needs a nonempty key and description}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{c+c1}{\PYGZsh{} 5) Ключи вариантов уникальны (важно для маппинга ответа).}
+    \PYG{k}{if} \PYG{n+nb}{len}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{n}{o}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{key}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{options}\PYG{p}{\PYGZcb{}}\PYG{p}{)} \PYG{o}{!=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Option keys must be unique}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{k}{if} \PYG{o+ow}{not} \PYG{n+nb}{isinstance}\PYG{p}{(}\PYG{n}{record}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{question}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n+nb}{str}\PYG{p}{)} \PYG{o+ow}{or} \PYG{o+ow}{not} \PYG{n}{record}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{question}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{strip}\PYG{p}{(}\PYG{p}{)}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Supply a nonempty question}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+
+    \PYG{c+c1}{\PYGZsh{} 6) В запрос отправляем только decision\PYGZhy{}поля (без answer/provenance из eval\PYGZhy{}записи).}
+    \PYG{n}{decision} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{n}{k}\PYG{p}{:} \PYG{n}{record}\PYG{p}{[}\PYG{n}{k}\PYG{p}{]} \PYG{k}{for} \PYG{n}{k} \PYG{o+ow}{in} \PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{question}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{\PYGZcb{}}
+    \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это хороший пример «границы ввода»: до вызова модели мы уже гарантируем форму задачи.
+
+\subsection*{Сборка запроса к модели}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{model}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{model}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{messages}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}
+        \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{role}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{system}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{content}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{SYSTEM}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{role}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{user}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{content}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{json}\PYG{o}{.}\PYG{n}{dumps}\PYG{p}{(}\PYG{n}{decision}\PYG{p}{,} \PYG{n}{ensure\PYGZus{}ascii}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{\PYGZcb{}}\PYG{p}{]}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{temperature}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{0}\PYG{p}{,}                 \PYG{c+c1}{\PYGZsh{} детерминированный выбор}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{max\PYGZus{}tokens}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{8}\PYG{p}{,}                  \PYG{c+c1}{\PYGZsh{} ответ должен быть коротким}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{logprobs}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{True}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{top\PYGZus{}logprobs}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{5}\PYG{p}{,}  \PYG{c+c1}{\PYGZsh{} можно посмотреть уверенность}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{response\PYGZus{}format}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{regex}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pattern}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{(}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{+} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{|}\PYG{l+s+s2}{\PYGZdq{}}\PYG{o}{.}\PYG{n}{join}\PYG{p}{(}\PYG{n}{o}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{options}\PYG{p}{)} \PYG{o}{+} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{)}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{chat\PYGZus{}template\PYGZus{}kwargs}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{enable\PYGZus{}thinking}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{False}\PYG{p}{\PYGZcb{}}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ключевые решения:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{regex constraint} ограничивает выход одной допустимой буквой;
+\item
+  \textbf{logprobs} дают наблюдаемость;
+\item
+  \textbf{temperature=0} уменьшает случайность (но не отменяет необходимость eval).
+\end{itemize}
+
+\subsection*{Разбор ответа}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{select}\PYG{p}{(}\PYG{n}{response}\PYG{p}{,} \PYG{n}{options}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{text} \PYG{o}{=} \PYG{n}{response}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choices}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{message}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{get}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{content}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{k}{if} \PYG{o+ow}{not} \PYG{n+nb}{isinstance}\PYG{p}{(}\PYG{n}{text}\PYG{p}{,} \PYG{n+nb}{str}\PYG{p}{)}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Response has no text}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{n}{selected} \PYG{o}{=} \PYG{n+nb}{next}\PYG{p}{(}\PYG{p}{(}\PYG{n}{o} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{options} \PYG{k}{if} \PYG{n}{o}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{==} \PYG{n}{text}\PYG{o}{.}\PYG{n}{strip}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{)}
+    \PYG{k}{if} \PYG{n}{selected} \PYG{o+ow}{is} \PYG{k+kc}{None}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n+ne}{ValueError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Model did not return exactly one allowed answer label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{selected}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{key}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{selected}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{key}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Даже при regex клиент всё равно проверяет ответ. Это правильный defensive pattern.
+
+\section{\texttt{train\_together.py}: recipe как код}
+
+\texttt{train\_together.py} не прячет обучение в «магической» CLI-команде, а хранит настройки в явном dict.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} /tmp/tev1/examples/train\PYGZus{}together.py (фрагмент)}
+\PYG{n}{SETTINGS} \PYG{o}{=} \PYG{n+nb}{dict}\PYG{p}{(}
+    \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Qwen/Qwen3.5\PYGZhy{}4B}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{suffix}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{tev1\PYGZhy{}4B\PYGZhy{}experimental}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{training\PYGZus{}method}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{sft}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{lora}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,}
+    \PYG{n}{lora\PYGZus{}r}\PYG{o}{=}\PYG{l+m+mi}{8}\PYG{p}{,}
+    \PYG{n}{lora\PYGZus{}alpha}\PYG{o}{=}\PYG{l+m+mi}{16}\PYG{p}{,}
+    \PYG{n}{lora\PYGZus{}dropout}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{,}
+    \PYG{n}{lora\PYGZus{}trainable\PYGZus{}modules}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{all\PYGZhy{}linear}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{n\PYGZus{}epochs}\PYG{o}{=}\PYG{l+m+mi}{1}\PYG{p}{,}
+    \PYG{n}{batch\PYGZus{}size}\PYG{o}{=}\PYG{l+m+mi}{8}\PYG{p}{,}
+    \PYG{n}{learning\PYGZus{}rate}\PYG{o}{=}\PYG{l+m+mf}{5e\PYGZhy{}5}\PYG{p}{,}
+    \PYG{n}{max\PYGZus{}seq\PYGZus{}length}\PYG{o}{=}\PYG{l+m+mi}{2048}\PYG{p}{,}
+    \PYG{n}{packing}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,}
+    \PYG{n}{n\PYGZus{}evals}\PYG{o}{=}\PYG{l+m+mi}{6}\PYG{p}{,}
+    \PYG{n}{n\PYGZus{}checkpoints}\PYG{o}{=}\PYG{l+m+mi}{3}\PYG{p}{,}
+    \PYG{n}{train\PYGZus{}on\PYGZus{}inputs}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{,}
+\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Что важно заметить:
+
+\begin{itemize}
+\tightlist
+\item
+  это \textbf{SFT LoRA} на обычной chat-модели;
+\item
+  \texttt{train\_on\_inputs=False} --- учим ответ, а не копировать prompt;
+\item
+  \texttt{packing=True} --- эффективность по токенам;
+\item
+  рецепт по умолчанию preview-only; реальный запуск требует \texttt{-\/-launch}.
+\end{itemize}
+
+Паттерн запуска:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+preview settings \PYGZhy{}\PYGZgt{} upload train/dev \PYGZhy{}\PYGZgt{} create fine\PYGZus{}tuning job \PYGZhy{}\PYGZgt{} save job id
+\end{Verbatim}
+\end{kevcodebox}
+
+Это хороший operational habit: не запускать billed job случайно.
+
+\section{\texttt{build\_dataset.py}: от сырого датасета к decision JSONL}
+
+\texttt{build\_dataset.py} показывает, что в Tev данные --- это тоже код.
+
+\subsection*{Канонизация и детерминизм}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{SEED} \PYG{o}{=} \PYG{l+m+mi}{20260920}
+\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{rng\PYGZus{}for}\PYG{p}{(}\PYG{n}{value}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{return} \PYG{n}{random}\PYG{o}{.}\PYG{n}{Random}\PYG{p}{(}\PYG{n+nb}{int}\PYG{p}{(}\PYG{n}{digest}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{SEED}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{:}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{value}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{,} \PYG{l+m+mi}{16}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Для многих операций используется детерминированный RNG от ключа/значения. Это помогает воспроизводимости (какие варианты перемешались, какой sample выбран).
+
+\subsection*{Финальная сборка записи}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{finalize}\PYG{p}{(}\PYG{n}{source}\PYG{p}{,} \PYG{n}{record\PYGZus{}id}\PYG{p}{,} \PYG{n}{state}\PYG{p}{,} \PYG{n}{question}\PYG{p}{,} \PYG{n}{options}\PYG{p}{,} \PYG{n}{gold}\PYG{p}{,} \PYG{n}{split}\PYG{p}{,} \PYG{n}{provenance}\PYG{p}{,} \PYG{n}{kind}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{group}\PYG{o}{=}\PYG{k+kc}{None}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{key} \PYG{o}{=} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{source}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{:}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{record\PYGZus{}id}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{n}{rng} \PYG{o}{=} \PYG{n}{rng\PYGZus{}for}\PYG{p}{(}\PYG{n}{key}\PYG{p}{)}
+    \PYG{c+c1}{\PYGZsh{} Для score порядок уровней сохраняется, для categorical вариантов — перемешивается.}
+    \PYG{k}{if} \PYG{n}{kind} \PYG{o}{!=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{score}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}
+        \PYG{n}{options} \PYG{o}{=} \PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)}
+        \PYG{n}{rng}\PYG{o}{.}\PYG{n}{shuffle}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)}
+
+    \PYG{n}{tagged} \PYG{o}{=} \PYG{p}{[}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{LABELS}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{key}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{k}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{description}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{d}\PYG{p}{\PYGZcb{}} \PYG{k}{for} \PYG{n}{i}\PYG{p}{,} \PYG{p}{(}\PYG{n}{k}\PYG{p}{,} \PYG{n}{d}\PYG{p}{)} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)}\PYG{p}{]}
+    \PYG{n}{answer} \PYG{o}{=} \PYG{n+nb}{next}\PYG{p}{(}\PYG{n}{o}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{tagged} \PYG{k}{if} \PYG{n}{o}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{key}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{==} \PYG{n}{gold}\PYG{p}{)}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{key}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{source}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{source}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{split}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{split}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kind}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{kind}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{group\PYGZus{}id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{group} \PYG{o+ow}{or} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{state}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{question}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{question}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{tagged}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answer}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{answer}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answer\PYGZus{}key}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{gold}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{provenance}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{provenance}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Что здесь важно:
+
+\begin{itemize}
+\tightlist
+\item
+  перемешивание options снижает позиционный bias;
+\item
+  ответ хранится как \texttt{label} и как \texttt{answer\_key};
+\item
+  есть \texttt{provenance}/\texttt{group\_id} для аудита и честных split'ов.
+\end{itemize}
+
+\subsection*{Формат обучения}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{messages}\PYG{p}{(}\PYG{n}{record}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{payload} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{n}{k}\PYG{p}{:} \PYG{n}{record}\PYG{p}{[}\PYG{n}{k}\PYG{p}{]} \PYG{k}{for} \PYG{n}{k} \PYG{o+ow}{in} \PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{question}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{\PYGZcb{}}
+    \PYG{k}{return} \PYG{p}{[}
+        \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{role}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{system}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{content}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{SYSTEM}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{role}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{user}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{content}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{json}\PYG{o}{.}\PYG{n}{dumps}\PYG{p}{(}\PYG{n}{payload}\PYG{p}{,} \PYG{n}{ensure\PYGZus{}ascii}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{role}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{assistant}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{content}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{record}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answer}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{p}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+То есть training example --- обычный chat SFT пример, где assistant должен выдать букву.
+
+\section{Где в Tev простота, а где цена}
+
+\textbf{Простота:}
+
+\begin{itemize}
+\tightlist
+\item
+  обычный LLM stack;
+\item
+  минимум кастомного runtime;
+\item
+  легко дебажить payload/logprobs.
+\end{itemize}
+
+\textbf{Цена/риски:}
+
+\begin{itemize}
+\tightlist
+\item
+  ответ опирается на текстовую генерацию буквы (даже если constrained);
+\item
+  вероятность по букве не то же самое, что pointer distribution по option spans;
+\item
+  несколько вопросов/branch isolation/structured decision head не являются центральной архитектурой.
+\end{itemize}
+
+\section{Что стоит перенять у Tev}
+
+Даже если вы строите Kev-стиль систему, у Tev есть удачные практики:
+
+\begin{itemize}
+\tightlist
+\item
+  строгая валидация входа до inference;
+\item
+  явный \texttt{repo@commit}/provenance в данных;
+\item
+  preview-only режим для платных операций;
+\item
+  детерминированная сборка датасета.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Какие проверки в \texttt{payload()} защищают от сломанного датасета, а какие --- от неоднозначного ответа?
+\item
+  Почему \texttt{answer\_key} полезнее хранить рядом с \texttt{answer} (буквой)?
+\item
+  Что сломается, если перемешать options в \texttt{score}-вопросе?
+\item
+  Почему \texttt{train\_on\_inputs=False} обычно важен для SFT?
+\item
+  Сравните сигнал \texttt{logprobs} у Tev и \texttt{softmax(logits)} у Kev: что общего и что различается?
+\end{enumerate}
+
+\section*{Источник}
+
+\begin{itemize}
+\tightlist
+\item
+  Репозиторий: \texttt{https://github.com/togethercomputer/tev1}
+\item
+  Ревизия, разобранная в книге: \texttt{1dde778} (локальный clone: \texttt{/tmp/tev1})
+\end{itemize}
+
+\section*{Источники}
+
+\begin{itemize}
+\tightlist
+\item
+  Tev repository: https://github.com/togethercomputer/tev1
+\item
+  Разобранная ревизия: \texttt{1dde778} (локальный clone \texttt{/tmp/tev1})
+\item
+  Локальные файлы: \texttt{examples/decide.py}, \texttt{finetune.py}, \texttt{evals/metric.py}, \texttt{evals/eval.py}
+\end{itemize}

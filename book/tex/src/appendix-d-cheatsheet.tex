@@ -1,0 +1,289 @@
+Одна страница для тех, кто уже прочитал книгу и хочет быстро вспомнить команду, переменную или порог. Здесь нет объяснений --- только ссылки на главы. Если команда или флаг не совпадают с \texttt{-\/-help}, прав код, а не шпаргалка.
+
+\section{Установка и первый запуск}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }sync\PYG{+w}{                                  }\PYG{c+c1}{\PYGZsh{} библиотека + тесты}
+uv\PYG{+w}{ }sync\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{                    }\PYG{c+c1}{\PYGZsh{} + FastAPI, TypeSafe SDK; на Mac ещё mlx\PYGZhy{}lm}
+uv\PYG{+w}{ }sync\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }mlx\PYG{+w}{                      }\PYG{c+c1}{\PYGZsh{} только MLX для библиотеки}
+
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}n\PYGZus{}per\PYGZus{}source\PYG{+w}{ }\PYG{l+m}{40}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{4}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/smoke\PYG{+w}{   }\PYG{c+c1}{\PYGZsh{} \PYGZti{}1 минута}
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:8009/v1/systemone\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}state\PYGZdq{}:\PYGZdq{}I was charged twice.\PYGZdq{},\PYGZdq{}questions\PYGZdq{}:\PYGZob{}\PYGZdq{}billing\PYGZdq{}:\PYGZob{}\PYGZdq{}type\PYGZdq{}:\PYGZdq{}noul\PYGZdq{},\PYGZdq{}instructions\PYGZdq{}:\PYGZdq{}Is this about billing?\PYGZdq{}\PYGZcb{}\PYGZcb{}\PYGZcb{}\PYGZsq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Задача
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Команда
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Первый запрос & \texttt{python\ book/code/python/first\_request.py} \\
+Проверить сервер & \texttt{curl\ -s\ localhost:8009/v1/models} \\
+Smoke на GPU & \texttt{KEV\_GPU=T4\ uv\ run\ modal\ run\ modal\_app.py::smoke} \\
+Тесты без весов & \texttt{uv\ run\ -\/-extra\ serve\ python\ -m\ pytest\ tests/test\_unit.py\ tests/test\_research.py\ tests/test\_generators.py\ tests/test\_conventions.py\ tests/test\_documents\_tools.py\ tests/test\_hard\_v1.py\ tests/test\_devtools\_v1.py\ tests/test\_breadth\_v1.py\ tests/test\_rounds.py\ -q} \\
+API-тесты & \texttt{KEV\_BASE\_URL=http://127.0.0.1:8009\ uv\ run\ -\/-extra\ serve\ python\ -m\ pytest\ tests/test\_api.py\ -q} \\
+\end{longtable}
+
+\section{Обучение}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} релизный рецепт 4B/9B}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}base\PYGZus{}revision\PYG{+w}{ }\PYGZlt{}sha\PYGZgt{}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }5e\PYGZhy{}5\PYG{+w}{ }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{4}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}p\PYGZus{}none\PYGZus{}pair\PYG{+w}{ }\PYG{l+m}{0}.25\PYG{+w}{ }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/kev\PYGZhy{}4b
+
+\PYG{c+c1}{\PYGZsh{} delta на своих данных}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }train.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}init\PYGZus{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }2e\PYGZhy{}5\PYG{+w}{ }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/mine
+
+\PYG{c+c1}{\PYGZsh{} full\PYGZhy{}weight, 8 GPU}
+torchrun\PYG{+w}{ }\PYGZhy{}\PYGZhy{}standalone\PYG{+w}{ }\PYGZhy{}\PYGZhy{}nproc\PYGZus{}per\PYGZus{}node\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}full\PYGZus{}ft\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}weights\PYGZus{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.8\PYGZhy{}27B\PYG{+w}{ }\PYGZhy{}\PYGZhy{}base\PYGZus{}revision\PYG{+w}{ }\PYGZlt{}sha\PYGZgt{}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/27b
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Флаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Зачем
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{-\/-init\_from} & run dir или Hub id & delta от выпущенного чекпоинта \\
+\texttt{-\/-lr} & 5e-5 (4B/9B), 2e-5 (delta) & скорость обучения \\
+\texttt{-\/-p\_none\_pair} & 0.25 & none-of-the-above парами \\
+\texttt{-\/-holdout} & источники через запятую & out-of-source оценка \\
+\texttt{-\/-perm\_kl/-\/-perm\_frac} & 0 / 0.3 & согласованность перестановок \\
+\texttt{-\/-ord\_w} & 0 & RPS для \texttt{score} \\
+\texttt{-\/-anchor/-\/-anchor\_w} & выкл / 0 & KL к базе \\
+\texttt{-\/-label\_smoothing/-\/-brier\_w/-\/-focal\_gamma} & 0 & калибровочные лоссы \\
+\texttt{-\/-length\_sort} & 0 & сбалансированные micro-batch'и \\
+\texttt{-\/-row\_budget} & нет & лимит padded-токенов на пасс \\
+\texttt{-\/-max\_steps} & нет & остановиться после N шагов \\
+\end{longtable}
+
+\section{Оценка}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v4/transfer\PYGZhy{}v4\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/eval
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.calibrate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}rows\PYG{+w}{ }runs/eval/rows.json
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.compare\PYG{+w}{ }\PYGZhy{}\PYGZhy{}candidate\PYG{+w}{ }runs/new\PYG{+w}{ }\PYGZhy{}\PYGZhy{}reference\PYG{+w}{ }runs/old
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.experiment\PYG{+w}{ }\PYGZhy{}\PYGZhy{}plan\PYG{+w}{ }experiments/your.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/study
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }readout\PYG{+w}{ }experiments/rounds/r19.json
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Артефакт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что внутри
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{rows.json} & по строке на вопрос, с логитами и метаданными \\
+\texttt{report.json} & accuracy, ECE/Brier/NLL, coverage, permutation, isolation \\
+\texttt{rejected.json} & записи, не влезшие в контекст \\
+\texttt{training\_metrics.json} & loss, grad norms, шаги, память \\
+\end{longtable}
+
+\texttt{-\/-allow-test} --- только для зарегистрированной confirmation-стадии. \texttt{-\/-remote\ \textless{}url\textgreater{}} оценивает любой System One endpoint; \texttt{-\/-rotations\ N} усредняет порядки вариантов.
+
+\section{Переменные окружения}
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Переменная & Значения & По умолчанию \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{KEV\_DTYPE} & \texttt{bf16}, \texttt{fp16}, \texttt{fp32} & \texttt{None} (fp32) \\
+\texttt{KEV\_MERGE} & \texttt{0}, \texttt{1} & \texttt{1} \\
+\texttt{KEV\_ATTN} & \texttt{sdpa}, \texttt{eager} & дефолт модели \\
+\texttt{KEV\_LORA\_SCALE} & число & \texttt{1.0} \\
+\texttt{KEV\_TEMPERATURE} & число & T из \texttt{head.pt} \\
+\texttt{KEV\_BACKEND} & \texttt{torch}, \texttt{mlx}, \texttt{auto} & \texttt{torch} (сервер: \texttt{auto}) \\
+\texttt{KEV\_CUDA\_GRAPHS} & \texttt{0}, \texttt{1} & off (сервер CUDA: on) \\
+\texttt{KEV\_FUSED} & \texttt{0}, \texttt{1} & off (сервер CUDA: on) \\
+\texttt{KEV\_API\_KEY} & строка & открыт \\
+\texttt{KEV\_PREFIX\_CACHE} & целое & \texttt{4} \\
+\texttt{KEV\_PREFIX\_MIN\_TOKENS} & целое & \texttt{0}/\texttt{384} по модели \\
+\texttt{KEV\_DATE\_FACTS} & \texttt{0}, \texttt{1} & \texttt{0} \\
+\texttt{KEV\_GPU} & \texttt{H100}, \texttt{H200:8}, \texttt{T4}\ldots{} & \texttt{H100} \\
+\texttt{KEV\_APP\_NAME} & строка & \texttt{kev-research} \\
+\end{longtable}
+
+\section{Контекст и лимиты}
+
+\begin{longtable}[]{@{}lrl@{}}
+\toprule\noalign{}
+Лимит & Значение & Где \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{MAX\_STATE} & 384 & обучение \\
+\texttt{MAX\_BRANCH} & 1 024 & обучение \\
+\texttt{MAX\_PACKED} & 2 048 & обучение \\
+\texttt{MAX\_TRAIN\_STATE} & 7 552 & обучение, \texttt{-\/-max\_state} \\
+\texttt{SERVE\_MAX\_STATE} & 8 192 & serving \\
+\texttt{SERVE\_MAX\_BRANCH} & 8 192 & serving \\
+\texttt{SERVE\_MAX\_PACKED} & 16 384 & serving \\
+\texttt{n\_perm} & 1--64 & \texttt{/permute} \\
+\end{longtable}
+
+\section{Решения и пороги}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Вопрос
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Правило
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Сравнивать модели? & Только на своих строках, paired record-clustered bootstrap \\
+Публиковать? & После confirmation; test читается один раз \\
+Выбирать кандидата? & Прошедший правило с лучшим зарегистрированным рангом \\
+Guard & Нижняя граница интервала, размер под suite \\
+Калибровка & T на development, served-vs-served \\
+Автоматизация & Порог по coverage@error на своих данных \\
+Откат & Предыдущий Hub-тег, не перезапись \\
+\end{longtable}
+
+Ориентиры из README (не универсальные): Kev автоматизирует 0.45--0.57 решений при 5 \% ошибок, Jev --- 0.70. Это свойство модели и данных, а не гарантия для вашего workload.
+
+\section{Стоимость}
+
+\begin{longtable}[]{@{}lr@{}}
+\toprule\noalign{}
+Ресурс & Ставка \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+H100 & \$3.95 / GPU·час \\
+H200 & \$4.54 / GPU·час \\
+B200 & \$6.25 / GPU·час \\
+T4 & \$0.59 / GPU·час \\
+CPU & \$0.0473 / core·час \\
+RAM/диск & \$0.008 / GiB·час \\
+\end{longtable}
+
+Источник --- \texttt{kev/budget.py}. Full-weight trial на 8×H200 стоит около \$41/час; бюджет study и admission bound считаются в \texttt{kev.rounds.validate}. 27B один эпох на 8×H200 --- около 7.1 ч / \$293 (PLAN.md).
+
+\section{Модели}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2308}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2308}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.3077}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2308}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+База
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Память (bf16)
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+GPU
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Kev-0.8B & Qwen3.5-0.8B & \textasciitilde1.5 ГБ & L4, любой Mac \\
+Kev-4B & Qwen3.5-4B & \textasciitilde8.4 ГБ & L40S, H100, 32 ГБ Mac \\
+Kev-9B & Qwen3.5-9B & \textasciitilde18 ГБ & L40S, H100, 32 ГБ Mac \\
+Kev-27B & Qwen3.8-27B & \textasciitilde55 ГБ (66 резидентных) & B200, H200, H100 80 ГБ \\
+\end{longtable}
+
+\section{Ollama и учебные модели}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+ollama\PYG{+w}{ }list\PYG{+w}{ }\PYG{o}{\PYGZam{}\PYGZam{}}\PYG{+w}{ }ollama\PYG{+w}{ }pull\PYG{+w}{ }kev
+ollama\PYG{+w}{ }show\PYG{+w}{ }kev\PYG{+w}{ }\PYGZhy{}\PYGZhy{}modelfile
+ollama\PYG{+w}{ }ps\PYG{+w}{                       }\PYG{c+c1}{\PYGZsh{} резидентная память, а не размер файла}
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{kevcallout}{Ловушка}{trap}
+Размер файла на диске не равен резидентной памяти. Сверяйте \texttt{ollama\ ps}, а не \texttt{ollama\ list}, прежде чем решать, влезет ли модель.
+\end{kevcallout}
+
+Для глав 36--37 быстрая проверка, что база вообще загружается и отдаёт скрытые состояния:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{transformers}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{AutoTokenizer}\PYG{p}{,} \PYG{n}{AutoModelForCausalLM}\PYG{p}{,} \PYG{n}{AutoModel}
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+
+\PYG{n}{tok} \PYG{o}{=} \PYG{n}{AutoTokenizer}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{HuggingFaceTB/SmolLM2\PYGZhy{}135M\PYGZhy{}Instruct}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n}{dec} \PYG{o}{=} \PYG{n}{AutoModelForCausalLM}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{HuggingFaceTB/SmolLM2\PYGZhy{}135M\PYGZhy{}Instruct}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{dec}\PYG{o}{.}\PYG{n}{model}\PYG{p}{(}\PYG{o}{*}\PYG{o}{*}\PYG{n}{tok}\PYG{p}{(}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{hello}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{return\PYGZus{}tensors}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pt}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{o}{.}\PYG{n}{last\PYGZus{}hidden\PYGZus{}state}\PYG{o}{.}\PYG{n}{shape}\PYG{p}{)}
+
+\PYG{n}{etok} \PYG{o}{=} \PYG{n}{AutoTokenizer}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{distilbert\PYGZhy{}base\PYGZhy{}uncased}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n}{enc} \PYG{o}{=} \PYG{n}{AutoModel}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{distilbert\PYGZhy{}base\PYGZhy{}uncased}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{enc}\PYG{p}{(}\PYG{o}{*}\PYG{o}{*}\PYG{n}{etok}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund requested}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{return\PYGZus{}tensors}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pt}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{o}{.}\PYG{n}{last\PYGZus{}hidden\PYGZus{}state}\PYG{o}{.}\PYG{n}{shape}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Сверьте каждую команду из D.2 с \texttt{-\/-help}. Какие флаги изменились с момента выхода книги?
+\item
+  Возьмите свой workload и заполните таблицу D.6: порог, метрика, guard, размер панели.
+\item
+  Посчитайте стоимость часа вашего сервера по D.7 и сравните с ценой за 1M запросов при вашем QPS.
+\item
+  Проверьте, какие переменные из D.4 читает \texttt{kev.serve}, а какие --- \texttt{kev.train}. Совпадает ли с главой 42?
+\item
+  Выберите модель из D.8 под вашу память с запасом 30 \%. Влезает ли она в fp32? Почему нет?
+\end{enumerate}

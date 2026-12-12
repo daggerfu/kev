@@ -1,0 +1,353 @@
+После обучения модель должна быть не только правильной, но и удобной для запуска. Для Kev-native чекпоинта самый прямой путь --- \texttt{python\ -m\ kev.serve}: он понимает \texttt{head.pt}, температуру, pointer head и формат \texttt{/v1/systemone}. Но если вы хотите дать модель пользователю через привычный локальный runtime, полезно понимать, как decision-модели упаковываются и запускаются в Ollama.
+
+Эта глава разделяет два случая. Первый --- вы используете уже готовую GGUF decision-модель, совместимую с Ollama runtime (как \texttt{kev}, \texttt{laya}, \texttt{tev1}, \texttt{d1} в каталоге). Второй --- вы обучили собственную encoder/decoder decision-модель в PyTorch и вам нужен практический путь до локального запуска.
+
+\section{Как выглядит decision-модель в Ollama}
+
+Проверьте локальный каталог:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+ollama\PYG{+w}{ }list
+ollama\PYG{+w}{ }show\PYG{+w}{ }kev\PYG{+w}{ }\PYGZhy{}\PYGZhy{}modelfile
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/api/tags\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+\end{Verbatim}
+\end{kevcodebox}
+
+На машине, где готовилась эта глава, \texttt{ollama\ list} показывал decision-модели \texttt{kev}, \texttt{laya}, \texttt{tev1:0.8b}, \texttt{d1}, \texttt{d3} (Ollama 0.40.21, Tesla T4). В \texttt{api/tags} у них есть capability \texttt{decision}; у некоторых также \texttt{vision}.
+
+Минимальный Modelfile для GGUF-модели выглядит так:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+FROM /path/to/model.gguf
+TEMPLATE \PYGZob{}\PYGZob{} .Prompt \PYGZcb{}\PYGZcb{}
+PARAMETER num\PYGZus{}ctx 8192
+\end{Verbatim}
+\end{kevcodebox}
+
+Это реальная форма, которую Ollama показывает для локальных GGUF decision-моделей: \texttt{FROM} указывает на blob/файл, \texttt{TEMPLATE} задаёт шаблон, \texttt{PARAMETER\ num\_ctx} ограничивает контекст. Лицензия и дополнительные параметры могут быть добавлены ниже.
+
+\section{Запуск через \texttt{/v1/systemone}}
+
+Decision-модели Ollama вызываются через System One API:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/v1/systemone\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}}
+\PYG{l+s+s1}{    \PYGZdq{}model\PYGZdq{}: \PYGZdq{}laya\PYGZdq{},}
+\PYG{l+s+s1}{    \PYGZdq{}state\PYGZdq{}: \PYGZdq{}I was charged twice for my order.\PYGZdq{},}
+\PYG{l+s+s1}{    \PYGZdq{}questions\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{      \PYGZdq{}billing\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{        \PYGZdq{}type\PYGZdq{}: \PYGZdq{}noul\PYGZdq{},}
+\PYG{l+s+s1}{        \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}Is this about billing?\PYGZdq{}}
+\PYG{l+s+s1}{      \PYGZcb{},}
+\PYG{l+s+s1}{      \PYGZdq{}team\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{        \PYGZdq{}type\PYGZdq{}: \PYGZdq{}choice\PYGZdq{},}
+\PYG{l+s+s1}{        \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}Which team should handle this ticket?\PYGZdq{},}
+\PYG{l+s+s1}{        \PYGZdq{}criteria\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{          \PYGZdq{}billing\PYGZdq{}: \PYGZdq{}Payments and refunds\PYGZdq{},}
+\PYG{l+s+s1}{          \PYGZdq{}shipping\PYGZdq{}: \PYGZdq{}Delivery problems\PYGZdq{},}
+\PYG{l+s+s1}{          \PYGZdq{}access\PYGZdq{}: \PYGZdq{}Login and account access\PYGZdq{}}
+\PYG{l+s+s1}{        \PYGZcb{}}
+\PYG{l+s+s1}{      \PYGZcb{}}
+\PYG{l+s+s1}{    \PYGZcb{}}
+\PYG{l+s+s1}{  \PYGZcb{}\PYGZsq{}}\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+\end{Verbatim}
+\end{kevcodebox}
+
+Пример ответа (laya):
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}laya\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}answers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.9317649270097113}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}team\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.9931341373900133}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.004836752834604175}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}access\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.0020291097753825076}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.98970120608502}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}usage\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}input\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{69}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}output\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это тот же контракт, который используется в Kev. Разница в runtime и упаковке модели, а не в форме запроса.
+
+\section{Создание модели через Modelfile}
+
+Если у вас есть GGUF-файл модели, Modelfile создаёт локальную Ollama-модель:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+cat\PYG{+w}{ }\PYGZgt{}\PYG{+w}{ }Modelfile\PYG{+w}{ }\PYG{l+s}{\PYGZlt{}\PYGZlt{}\PYGZsq{}EOF\PYGZsq{}}
+\PYG{l+s}{FROM ./my\PYGZhy{}decision\PYGZhy{}model.gguf}
+\PYG{l+s}{TEMPLATE \PYGZob{}\PYGZob{} .Prompt \PYGZcb{}\PYGZcb{}}
+\PYG{l+s}{PARAMETER num\PYGZus{}ctx 4096}
+\PYG{l+s}{EOF}
+
+ollama\PYG{+w}{ }create\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}f\PYG{+w}{ }Modelfile
+ollama\PYG{+w}{ }list
+\end{Verbatim}
+\end{kevcodebox}
+
+Полезные команды:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+ollama\PYG{+w}{ }create\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}f\PYG{+w}{ }Modelfile\PYG{+w}{      }\PYG{c+c1}{\PYGZsh{} создать}
+ollama\PYG{+w}{ }show\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}\PYGZhy{}modelfile\PYG{+w}{          }\PYG{c+c1}{\PYGZsh{} посмотреть итоговый Modelfile}
+ollama\PYG{+w}{ }show\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}\PYGZhy{}parameters\PYG{+w}{         }\PYG{c+c1}{\PYGZsh{} параметры}
+ollama\PYG{+w}{ }rm\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{                        }\PYG{c+c1}{\PYGZsh{} удалить}
+ollama\PYG{+w}{ }cp\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }my\PYGZhy{}decision:backup\PYG{+w}{     }\PYG{c+c1}{\PYGZsh{} копия/тег}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если вы скачали GGUF от опубликованной decision-модели, обычно достаточно указать \texttt{FROM} на файл и сохранить \texttt{num\_ctx} разумным для модели. Для vision-decision моделей в Modelfile также будет projector/blob; смотрите \texttt{ollama\ show\ \textless{}model\textgreater{}\ -\/-modelfile} как на эталон.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{ollama\ create} упаковывает модель для Ollama runtime, но не превращает произвольный PyTorch checkpoint в decision-модель. Для кастомной pointer-head модели нужен runtime, который понимает этот head (Kev server) или экспорт в формат, который понимает Ollama.
+\end{kevcallout}
+
+\section{Путь для собственной PyTorch-модели}
+
+У собственной модели из глав 24/31/32/36/37 обычно есть PyTorch-веса (\texttt{.pt}/\texttt{.safetensors}), код forward и pointer head. Практический путь такой.
+
+\subsection*{Вариант 1: HTTP-сервис, совместимый с System One}
+
+Самый надёжный путь --- поднять свой \texttt{/v1/systemone} endpoint. Тогда клиентский код не зависит от того, где живёт модель.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} app.py}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{fastapi}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{FastAPI}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{pydantic}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{BaseModel}
+
+\PYG{n}{app} \PYG{o}{=} \PYG{n}{FastAPI}\PYG{p}{(}\PYG{p}{)}
+
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{Req}\PYG{p}{(}\PYG{n}{BaseModel}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{model}\PYG{p}{:} \PYG{n+nb}{str} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}
+    \PYG{n}{state}\PYG{p}{:} \PYG{n+nb}{object}
+    \PYG{n}{questions}\PYG{p}{:} \PYG{n+nb}{dict}
+
+\PYG{n+nd}{@app}\PYG{o}{.}\PYG{n}{post}\PYG{p}{(}\PYG{l+s+s1}{\PYGZsq{}}\PYG{l+s+s1}{/v1/systemone}\PYG{l+s+s1}{\PYGZsq{}}\PYG{p}{)}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{systemone}\PYG{p}{(}\PYG{n}{req}\PYG{p}{:} \PYG{n}{Req}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} 1) превратить req.state/questions в ваш input}
+    \PYG{c+c1}{\PYGZsh{} 2) прогнать encoder/decoder + pointer head}
+    \PYG{c+c1}{\PYGZsh{} 3) вернуть answers в формате System One}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{model}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{my\PYGZhy{}decision}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answers}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mf}{0.91}\PYG{p}{\PYGZcb{}}
+        \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{usage}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}tokens}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{0}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{output\PYGZus{}tokens}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{0}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Запуск:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uvicorn\PYG{+w}{ }app:app\PYG{+w}{ }\PYGZhy{}\PYGZhy{}host\PYG{+w}{ }\PYG{l+m}{0}.0.0.0\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Этот вариант работает для любой архитектуры: SmolLM2, nanoGPT, DistilBERT, MiniLM, Kev.
+
+\subsection*{Вариант 2: GGUF + Ollama}
+
+Этот вариант подходит, когда у вас есть модель в формате, который Ollama уже умеет исполнять как decision model. Для стандартных LLM это обычный GGUF pipeline; для кастомной decision-головы поддержка зависит от runtime.
+
+Проверяйте реальность так:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} 1. Смотрите, как устроена эталонная модель}
+ollama\PYG{+w}{ }show\PYG{+w}{ }kev\PYG{+w}{ }\PYGZhy{}\PYGZhy{}modelfile
+ollama\PYG{+w}{ }show\PYG{+w}{ }d1\PYG{+w}{ }\PYGZhy{}\PYGZhy{}modelfile
+
+\PYG{c+c1}{\PYGZsh{} 2. Создайте модель из GGUF}
+ollama\PYG{+w}{ }create\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}f\PYG{+w}{ }Modelfile
+
+\PYG{c+c1}{\PYGZsh{} 3. Проверьте capability и API}
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/api/show\PYG{+w}{ }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}model\PYGZdq{}:\PYGZdq{}my\PYGZhy{}decision\PYGZdq{}\PYGZcb{}\PYGZsq{}}\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/v1/systemone\PYG{+w}{ }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}model\PYGZdq{}:\PYGZdq{}my\PYGZhy{}decision\PYGZdq{},\PYGZdq{}state\PYGZdq{}:\PYGZdq{}test\PYGZdq{},\PYGZdq{}questions\PYGZdq{}:\PYGZob{}\PYGZdq{}ok\PYGZdq{}:\PYGZob{}\PYGZdq{}type\PYGZdq{}:\PYGZdq{}noul\PYGZdq{},\PYGZdq{}instructions\PYGZdq{}:\PYGZdq{}Is this a test?\PYGZdq{}\PYGZcb{}\PYGZcb{}\PYGZcb{}\PYGZsq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если \texttt{/v1/systemone} не поддерживается для вашей упакованной модели, не маскируйте это prompt-обёрткой: это уже другой контракт. Для production decision API лучше честный System One сервис.
+
+\subsection*{Вариант 3: Kev checkpoint}
+
+Если модель обучена через Kev (\texttt{head.pt} + base/adapters), используйте родной сервер:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.serve\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/my\PYGZhy{}model/checkpoint\PYG{+w}{ }\PYGZhy{}\PYGZhy{}port\PYG{+w}{ }\PYG{l+m}{8009}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это даёт тот же \texttt{/v1/systemone}, batch/graph/cache поведение Kev и корректную загрузку \texttt{PointerHead}.
+
+\section{Минимальный чек-лист упаковки}
+
+Перед тем как отдавать модель пользователю, проверьте:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Контракт} --- запрос/ответ соответствует System One.
+\item
+  \textbf{Температура} --- калиброванная температура зашита в checkpoint или явно настроена.
+\item
+  \textbf{Версия} --- имя модели содержит размер/дату/ревизию (\texttt{my-triage-4b-2026-12-11}).
+\item
+  \textbf{Контекст} --- \texttt{num\_ctx}/лимиты не меньше реального state.
+\item
+  \textbf{Smoke test} --- один \texttt{noul}, один \texttt{choice}, один \texttt{score}.
+\item
+  \textbf{Латентность} --- измерена на целевом железе.
+\item
+  \textbf{Откат} --- предыдущая модель доступна по отдельному тегу.
+\end{enumerate}
+
+Smoke test:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/v1/systemone\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}model\PYGZdq{}:\PYGZdq{}my\PYGZhy{}decision\PYGZdq{},\PYGZdq{}state\PYGZdq{}:\PYGZdq{}The app crashes after login.\PYGZdq{},\PYGZdq{}questions\PYGZdq{}:\PYGZob{}\PYGZdq{}bug\PYGZdq{}:\PYGZob{}\PYGZdq{}type\PYGZdq{}:\PYGZdq{}noul\PYGZdq{},\PYGZdq{}instructions\PYGZdq{}:\PYGZdq{}Is this a bug report?\PYGZdq{}\PYGZcb{},\PYGZdq{}severity\PYGZdq{}:\PYGZob{}\PYGZdq{}type\PYGZdq{}:\PYGZdq{}score\PYGZdq{},\PYGZdq{}instructions\PYGZdq{}:\PYGZdq{}How severe is it?\PYGZdq{},\PYGZdq{}criteria\PYGZdq{}:[\PYGZdq{}low\PYGZdq{},\PYGZdq{}medium\PYGZdq{},\PYGZdq{}high\PYGZdq{}]\PYGZcb{},\PYGZdq{}team\PYGZdq{}:\PYGZob{}\PYGZdq{}type\PYGZdq{}:\PYGZdq{}choice\PYGZdq{},\PYGZdq{}instructions\PYGZdq{}:\PYGZdq{}Which team?\PYGZdq{},\PYGZdq{}criteria\PYGZdq{}:\PYGZob{}\PYGZdq{}frontend\PYGZdq{}:\PYGZdq{}UI\PYGZdq{},\PYGZdq{}backend\PYGZdq{}:\PYGZdq{}API\PYGZdq{},\PYGZdq{}auth\PYGZdq{}:\PYGZdq{}Login\PYGZdq{}\PYGZcb{}\PYGZcb{}\PYGZcb{}\PYGZcb{}\PYGZsq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Что выбрать на практике}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Ситуация
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Рекомендация
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Уже есть GGUF decision-модель & \texttt{Modelfile} + \texttt{ollama\ create} + \texttt{/v1/systemone} \\
+Обучили Kev checkpoint & \texttt{python\ -m\ kev.serve} \\
+Обучили свой PyTorch encoder/decoder & FastAPI \texttt{/v1/systemone}, затем при необходимости экспорт \\
+Нужна максимальная совместимость с клиентами & держите System One контракт неизменным \\
+\end{longtable}
+
+Главная мысль: Ollama --- удобная оболочка доставки, но контракт решения важнее оболочки. Если модель не отдаёт стабильный System One ответ, она ещё не упакована как decision model --- она просто где-то запущена.
+
+\section{Диагностика и границы}
+
+Если модель «не работает» в Ollama, проблема обычно не в весах, а в контракте или лимитах.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Симптом
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что проверить
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Команда
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{/v1/systemone} возвращает ошибку формата & Модель вообще decision-capable? & \texttt{curl\ -s\ http://127.0.0.1:11434/api/show\ -d\ \textquotesingle{}\{"model":"my-decision"\}\textquotesingle{}} \\
+Модель выбрана, но ответ мусорный/нестабильный & Совпадает ли \texttt{TEMPLATE} и формат prompt с тем, что ожидал runtime & \texttt{ollama\ show\ my-decision\ -\/-modelfile} \\
+Длинный \texttt{state} даёт плохой ответ & Не обрезается ли контекст & увеличьте \texttt{PARAMETER\ num\_ctx}, но не выше реального лимита модели \\
+После создания модели старая версия всё ещё в памяти & Загружен старый runner & \texttt{ollama\ ps}, затем \texttt{ollama\ stop\ my-decision} \\
+Нужно понять реальную скорость & Не смотрите только на первый запрос: он включает загрузку & второй запрос после прогрева; \texttt{ollama\ ps} показывает \texttt{processor}/память \\
+\end{longtable}
+
+Проверка capability и загруженного состояния:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} capability decision должна быть у модели}
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/api/show\PYG{+w}{ }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}\PYGZdq{}model\PYGZdq{}:\PYGZdq{}laya\PYGZdq{}\PYGZcb{}\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }rg\PYG{+w}{ }\PYGZhy{}n\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}decision|context|vision|family\PYGZdq{}}
+
+\PYG{c+c1}{\PYGZsh{} какая модель реально сидит в памяти}
+ollama\PYG{+w}{ }ps
+\end{Verbatim}
+\end{kevcodebox}
+
+Границы, которые важно проговорить заранее:
+
+\begin{itemize}
+\tightlist
+\item
+  GGUF/\texttt{ollama\ create} решают доставку и локальный запуск. Они не решают обучение, калибровку и не добавляют pointer head сами.
+\item
+  Для кастомной архитектуры (своя голова, свой чекпоинт) самый честный путь --- собственный \texttt{/v1/systemone} сервис. Это тот же контракт, но ваш runtime.
+\item
+  \texttt{num\_ctx} в Modelfile --- это лимит runtime. Если модель обучалась на 512 токенах (как Laya), больший \texttt{num\_ctx} не даст качества на длинном входе.
+\item
+  Для vision decision-моделей нужны и веса модели, и projector; копируйте эталонный Modelfile через \texttt{ollama\ show\ \textless{}model\textgreater{}\ -\/-modelfile}, а не собирайте его наугад.
+\item
+  Первый запрос после \texttt{ollama\ run/create} часто включает загрузку модели в память. Для замера latency используйте прогретый второй/третий запрос (так делает и \texttt{book/code/python/ollama\_probe.py}).
+\end{itemize}
+
+Если нужен быстрый локальный A/B перед упаковкой, держите два тега:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+ollama\PYG{+w}{ }cp\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }my\PYGZhy{}decision:v1
+\PYG{c+c1}{\PYGZsh{} пересобрали модель}
+ollama\PYG{+w}{ }create\PYG{+w}{ }my\PYGZhy{}decision\PYG{+w}{ }\PYGZhy{}f\PYG{+w}{ }Modelfile
+\PYG{c+c1}{\PYGZsh{} smoke test не прошёл — вернуть старую}
+ollama\PYG{+w}{ }cp\PYG{+w}{ }my\PYGZhy{}decision:v1\PYG{+w}{ }my\PYGZhy{}decision
+\end{Verbatim}
+\end{kevcodebox}
+
+Это простой rollback без изменения клиентского кода: клиенты продолжают обращаться к имени \texttt{my-decision}.
+
+\section*{Что запомнить}
+
+Ollama упаковывает совместимую GGUF decision-модель в локальный runtime, но не превращает произвольный PyTorch-чекпоинт в System One модель. Для готовых GGUF достаточно \texttt{Modelfile} + \texttt{ollama\ create}; для Kev-чекпоинта используйте \texttt{python\ -m\ kev.serve}; для собственной PyTorch-головы --- HTTP \texttt{/v1/systemone}. Проверяйте \texttt{decision} capability, \texttt{num\_ctx}, прогретую latency и rollback-тег перед тем, как менять имя модели, на которое смотрят клиенты.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Выполните \texttt{ollama\ show\ laya\ -\/-modelfile} и \texttt{ollama\ show\ kev\ -\/-modelfile}. Сравните \texttt{FROM}, \texttt{TEMPLATE}, \texttt{num\_ctx}.
+\item
+  Создайте локальную копию модели тегом: \texttt{ollama\ cp\ laya\ laya:local-test}.
+\item
+  Напишите smoke-test скрипт, который проверяет три типа вопросов и падает, если формат ответа неожиданный.
+\item
+  Поднимите минимальный FastAPI \texttt{/v1/systemone} для игрушечной модели из главы 24.
+\item
+  Сравните latency одного запроса через Ollama и через прямой Python inference.
+\item
+  Определите, какой \texttt{num\_ctx} нужен вашему workload: посчитайте токены state + questions + options.
+\item
+  Составьте план отката: как быстро переключиться с \texttt{my-model:v2} на \texttt{my-model:v1}.
+\end{enumerate}

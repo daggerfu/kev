@@ -1,0 +1,314 @@
+Чекпоинт прошёл зарегистрированное правило. На development он лучше родителя, guard'ы не просели, калибровка в допуске. Казалось бы, осталось выложить веса на Hub и написать пост. Именно на этом шаге чаще всего и совершается ошибка: правило проверяло гипотезу на одних строках, а релиз объявляет вывод для всего мира. Между «прошло read-out» и «можно публиковать» лежит короткая, но обязательная процедура: подтверждение на нечитаных partition'ах, фиксация чисел с провенансом, модель-карта, версия и план отката.
+
+Эта глава --- про последний участок пути. Она опирается на \texttt{kev/rounds.py}, \texttt{kev/metrics.py}, \texttt{kev.compare}, \texttt{kev.publish}, \texttt{docs/claims.json} и правила из PLAN.md. Числа взяты из committed-отчётов; если число иллюстративное, это сказано прямо.
+
+\section{Read-out --- это не релиз}
+
+В исследовательском протоколе Kev у каждого раунда есть три стадии. Сначала \textbf{обучение} плеч: конфигурации, которые отличаются одним фактором. Потом \textbf{read-out}: каждое плечо и его родитель читаются на development-панелях, правило сравнивает их парными интервалами и называет кандидата. И только потом \textbf{confirmation}: кандидат читается на test и locked-партициях, по одному разу на стадию.
+
+Причина такой осторожности проста. Development-панель использовалась для выбора, значит, она уже не является независимой оценкой. Если вы посмотрели на неё десять раз и выбрали лучший из десяти вариантов, вероятность случайного выигрыша выросла. Test, который не читали ни разу, этой проблемы не имеет --- но теряет её только до первого чтения. Поэтому test читается один раз на кандидата, а не «один раз на исследование» и не «пока не понравится результат».
+
+В \texttt{kev.rounds} это разделено на команды:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }readout\PYG{+w}{   }experiments/rounds/r19.json
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }launch\PYGZhy{}reads\PYG{+w}{ }experiments/rounds/r19.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}stage\PYG{+w}{ }tests\PYG{+w}{ }\PYGZhy{}\PYGZhy{}arm\PYG{+w}{ }27b\PYGZhy{}lr5e6
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }confirm\PYG{+w}{   }experiments/rounds/r19.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}stage\PYG{+w}{ }tests\PYG{+w}{ }\PYGZhy{}\PYGZhy{}arm\PYG{+w}{ }27b\PYGZhy{}lr5e6
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{readout} не читает test. \texttt{confirm} пишет отдельный verdict в \texttt{runs/r19-verdict/\textless{}size\textgreater{}-\textless{}stage\textgreater{}.json} и не меняет read-out. Это не бюрократия: артефакты разных стадий должны оставаться раздельными, иначе потом невозможно восстановить, на каких строках принималось решение.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{-\/-allow-test} в \texttt{kev.benchmark} --- техническая возможность, а не разрешение. Если вы вызываете benchmark с \texttt{-\/-allow-test} вне зарегистрированной confirmation-стадии, вы сжигаете test для всех последующих кандидатов. В Kev это считается ошибкой процесса, а не «быстрым взглядом».
+\end{kevcallout}
+
+\section{Парный record-clustered bootstrap}
+
+Решение в Kev принимается не по разнице средних, а по интервалу парной дельты. Единица ресемплинга --- не отдельный вопрос, а группа записей: \texttt{(source,\ group)} внутри источника. Это важно, потому что вопросы одного документа и варианты одной записи зависят друг от друга. Если ресемплировать вопросы независимо, интервал получится слишком узким, и шум будет выглядеть как эффект.
+
+\texttt{kev.metrics.paired\_bootstrap} берёт одни и те же пары \texttt{(id,\ question)} у кандидата и родителя, проверяет, что метки, порядок вариантов и метаданные совпадают, и считает дельту на 2 000 ресэмплах с seed 0. Для research-раундов используется \texttt{kev.rounds.paired}: \texttt{samples=2000}, \texttt{seed=0}, \texttt{aggregation="micro"}. Micro означает, что все строки входят с равным весом; macro усредняет сначала по задачам и нужен, когда большая лёгкая задача не должна перевешивать маленькую трудную.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{metrics}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{paired\PYGZus{}bootstrap}
+
+\PYG{n}{x} \PYG{o}{=} \PYG{n}{paired\PYGZus{}bootstrap}\PYG{p}{(}\PYG{n}{candidate\PYGZus{}rows}\PYG{p}{,} \PYG{n}{reference\PYGZus{}rows}\PYG{p}{,} \PYG{n}{samples}\PYG{o}{=}\PYG{l+m+mi}{2000}\PYG{p}{,} \PYG{n}{seed}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{,}
+                     \PYG{n}{metric}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{acc}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{aggregation}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{micro}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{x}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{micro\PYGZus{}acc\PYGZus{}delta}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{x}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ci95}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Читать результат нужно по трём правилам.
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Интервал важнее точки.} Дельта +1.5 п.п. с интервалом {[}−0.6, +3.7{]} не доказывает улучшения; дельта +0.5 с интервалом {[}+0.1, +0.9{]} доказывает.
+\item
+  \textbf{Критерии формулируются на границах.} «Primary: lower bound \textgreater{} 0», «guard: lower bound ≥ −2 п.п.» --- это утверждения о границе интервала, а не о среднем.
+\item
+  \textbf{Пара должна быть полной.} \texttt{paired\_bootstrap} требует одинаковый набор чистых строк. Если один чекпоинт отклонил запись из-за контекста, а другой нет, сравнивать «как есть» нельзя: у вас разные популяции. В отчётах такие записи выносятся отдельно, а не молча выкидываются.
+\end{enumerate}
+
+Для калибровки дельта считается по Brier/ECE/NLL, для автоматизации --- по coverage@error и AURC. Эти метрики нелинейны, поэтому \texttt{paired\_bootstrap} пересчитывает их на каждом ресэмпле, а не усредняет построчные значения.
+
+\section{Сколько строк нужно, чтобы guard сработал}
+
+Самая частая ошибка в release-решении --- guard, который физически не может различить эффект и шум. На 656 вопросах стандартная ошибка accuracy около ±1.7 п.п. (95 \% интервал примерно ±3.4 п.п. для одной выборки; парный интервал обычно уже, но не волшебно). На 89 строках TypeSafe разброс ±6 п.п. Поэтому guard «не хуже −1 п.п.» на 656 строках требует точки около +0.7 п.п., чтобы нижняя граница дотянулась до −1. На 89 строках такой guard почти бессмысленен: он пропустит и реальное ухудшение, и реальное улучшение.
+
+В Kev это записано как finding 12: guards must be sized to what a suite can resolve. Отсюда три практических следствия.
+
+\begin{itemize}
+\tightlist
+\item
+  Маленькие suite'ы объединяются в пул. «Pooled external guard» по SemIf, scienthoon, WANLI-v2 и TypeSafe даёт больше строк и более узкий интервал, чем каждый набор по отдельности.
+\item
+  «Not worse» guard не требует точки выше нуля. Он проверяет только нижнюю границу, и это честно: если задача --- не ухудшиться, не нужно требовать улучшения.
+\item
+  Один seed --- не доказательство. На 9B разброс между seeds около ±1 п.п. на коротких состояниях и ±2 п.п. на длинных панелях. Лидерство в один пункт на одном seed --- шум.
+\end{itemize}
+
+Для парных бинарных исходов полезен McNemar: он смотрит только на несогласованные пары. Если кандидат исправил 12 вопросов и сломал 2, точный тест даёт p ≈ 0.013; если исправил 5 и сломал 2 --- p ≈ 0.45. Это не заменяет бутстрэп по дельте, но помогает понять, за счёт чего она получилась: за нескольких крупных исправлений или за обмен «одно новое правое на одно новое левое».
+
+\begin{longtable}[]{@{}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3636}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3636}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.2727}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedleft
+Размер панели
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Примерный 95 \% интервал accuracy
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что можно различить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+89 & ±6 п.п. & только очень большой эффект \\
+656 & ±3.4 п.п. (одна выборка) & эффект около 2 п.п. и больше \\
+1 083 & ±2.6 п.п. & эффект около 1.5 п.п. \\
+1 800 (пул) & ±2 п.п. & эффект около 1 п.п. \\
+\end{longtable}
+
+Числа в таблице --- грубая арифметика биномиального интервала при \texttt{p\ ≈\ 0.8}; парный интервал может быть уже, если строки согласованы. Они нужны не для точного расчёта, а для проверки, что ваш guard вообще имеет шанс сработать.
+
+\section{Guard'ы, test-once и один кандидат на размер}
+
+Релизное правило Kev почти всегда состоит из трёх слоёв.
+
+\textbf{Primary.} Главный вопрос исследования. Для раунда 19 это \texttt{breadth.acc.lower\ \textgreater{}\ 0}: full-weight SFT на широком корпусе должен быть лучше Kev-27B на breadth-v1 development, и нижняя граница должна быть выше нуля.
+
+\textbf{Guards.} Защита от побочного ущерба. В том же раунде: pooled Kev-панель не хуже −1 п.п., short-state accuracy не хуже −2 п.п., Brier не хуже +0.01, confident errors не хуже +1 п.п., WANLI-v2 и scienthoon не хуже −2 п.п. каждый, pooled externals не хуже −1.5 п.п., unknowable share ≤ 0.05, ECE не хуже родителя +0.01.
+
+\textbf{Calibration.} Отдельный слой, потому что модель может сохранить accuracy и потерять честность вероятностей. Служить нужно на температуре, подобранной на своих development-строках, а не на чужой. Для SFT-плеч раунда 19 температура подбирается на \texttt{sft-v1} development, для Kev-27B остаётся shipped 1.38.
+
+После прохождения правила выбирается \textbf{один кандидат на размер}: прошедшее плечо с лучшим зарегистрированным рангом. Атрибуционные плечи (например, \texttt{27b-olddata} в раунде 19) сообщаются, но никогда не выбираются. Если правило прошли два плеча, выбирается то, у которого выше зарегистрированный rank, а не то, которое больше нравится автору. Это защищает от post-hoc выбора.
+
+Confirmation идёт стадиями и тоже по одному разу. Сначала test-панели, потом locked read. Для 27B locked-порог был \texttt{transfer-v4\ accuracy\ ≥\ 0.886} (Kev-27B 0.896 минус 1 п.п.) и served Brier ≤ 0.165. Если кандидат проходит test, но валит locked, он не релизится; если валит test, locked вообще не читается. Так locked остаётся чистым для следующего кандидата.
+
+\section{Чек-лист перед публикацией}
+
+Публикация --- это не только \texttt{kev.publish}. Перед ней нужно собрать провенанс и проверить, что артефакт соответствует тому, что вы измеряли. Минимальный набор артефактов выглядит так.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Артефакт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Зачем
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+checkpoint & веса и \texttt{head.pt} & \texttt{runs/\textless{}run\textgreater{}/checkpoint/} \\
+\texttt{rows.json} & построчные ответы и логиты для бутстрэпа & \texttt{runs/\textless{}run\textgreater{}/rows.json} \\
+\texttt{report.json} & агрегированные метрики & \texttt{runs/\textless{}run\textgreater{}/report.json} \\
+\texttt{predictions.jsonl} & сырые предсказания & \texttt{runs/\textless{}run\textgreater{}/predictions.jsonl} \\
+calibration & T и OOF-отчёт & \texttt{head.pt{[}"temperature\_fit"{]}} или \texttt{kev.calibrate} \\
+compare & парная дельта против родителя & вывод \texttt{kev.compare} \\
+model card & человеческое описание и ограничения & \texttt{docs/model-cards/\textless{}name\textgreater{}.md} \\
+\end{longtable}
+
+Без \texttt{rows.json} нельзя честно пересчитать bootstrap. Без base revision и commit нельзя воспроизвести инференс. Поэтому чек-лист ниже начинается с провенанса, а не с красивой цифры.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Проверка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Команда / файл
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что должно быть верно
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Код и данные зафиксированы & \texttt{git\ rev-parse\ HEAD}, \texttt{manifest.json} & commit, suite hash и base revision записаны в \texttt{result.json}/\texttt{head.pt} \\
+Чекпоинт загружается & \texttt{Checkpoint(run).load(device)} & adapter или shards совпадают с \texttt{head.pt{[}"weights"{]}} \\
+Температура записана & \texttt{head.pt{[}"temperature"{]}}, \texttt{temperature\_fit.cross\_validation} & T подобрана на development, OOF-отчёт приложен \\
+Числа трассируются & \texttt{docs/claims.json}, \texttt{scripts/verify\_claims.py} & каждое опубликованное число имеет \texttt{source} и \texttt{path} \\
+Модель-карта заполнена & \texttt{docs/model-cards/\textless{}name\textgreater{}.md} & рецепт, данные, метрики, ограничения, provenance \\
+Лицензия и база & frontmatter карточки & \texttt{license}, \texttt{base\_model}, \texttt{base\_model\_relation} \\
+Тест прочитан один раз & \texttt{runs/locked/...} & есть запись о стадии и кандидате \\
+Откат возможен & Hub tag / revision & предыдущая версия остаётся доступной \\
+\end{longtable}
+
+Отдельно проверьте \textbf{served against served}. Если кандидат измерялся на температуре 1.0, а релизный чекпоинт служит на 1.38, числа несравнимы. В Kev каждая сторона сравнения служится на температуре, подобранной на её собственных development-строках; релиз записывает эту T в \texttt{head.pt}, и все опубликованные числа используют shipped T. \texttt{scripts/calibrate\_checkpoint.py} делает именно это: пишет T и OOF-отчёт, не меняя argmax.
+
+\texttt{docs/claims.json} --- это машиночитаемая связь между текстом и отчётом. Запись выглядит так:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}printed\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}0.845\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}in\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}README.md\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}docs/model\PYGZhy{}cards/kev\PYGZhy{}9b.md\PYGZdq{}}\PYG{p}{],}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}source\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}runs/jev\PYGZhy{}decision\PYGZhy{}v4/report.json\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}path\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}clean\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}acc\PYGZdq{}}\PYG{p}{]}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{scripts/verify\_claims.py} в CI открывает \texttt{source}, идёт по \texttt{path} и сравнивает с \texttt{printed} (с учётом \texttt{scale}, если число напечатано в процентах). Если отчёт пересчитан и число разошлось, CI падает. Это единственный способ не расходиться тексту и evidence.
+
+\section{Модель-карта и публикация}
+
+Модель-карта --- формальный документ, а не пост. В ней должны быть:
+
+\begin{itemize}
+\tightlist
+\item
+  что это за модель и на какой базе (с ревизией);
+\item
+  рецепт: LoRA или full-weight, данные, эпохи, LR, температура;
+\item
+  результаты на development и test, с n и partition;
+\item
+  калибровка: ECE/Brier, coverage@error, OOD;
+\item
+  ограничения: язык, длина, модальность, размер, что модель не умеет;
+\item
+  provenance: trial, commit, suite hash, ссылки на отчёты.
+\end{itemize}
+
+Шаблон и примеры --- в \texttt{docs/model-cards/}. Frontmatter заполняется вручную, а \texttt{kev.publish} подставляет \texttt{base\_model} из \texttt{head.pt} и добавляет \texttt{base\_model\_relation:\ finetune} для full-weight или \texttt{adapter} для LoRA.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.publish\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/r19\PYGZhy{}27b\PYGZhy{}lr5e6/00\PYGZhy{}trial\PYGZhy{}0/checkpoint\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}repo\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}27b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}card\PYG{+w}{ }docs/model\PYGZhy{}cards/kev\PYGZhy{}27b.md\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}message\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Kev\PYGZhy{}27B: full\PYGZhy{}weight SFT on sft\PYGZhy{}v1\PYGZdq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}tag\PYG{+w}{ }v1.1
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{-\/-run} принимает локальный каталог или Hub id. Для LoRA публикуются \texttt{adapter\_config.json} и \texttt{adapter\_model.safetensors}; для full-weight --- \texttt{config.json}, все \texttt{model*.safetensors} и индекс. Всегда едут \texttt{head.pt}, токенизатор, \texttt{eval.json} и, если найден, \texttt{train.log}. \texttt{-\/-private} создаёт приватный репозиторий, \texttt{-\/-revision} публикует в ветку (для кандидата, который не должен заменить релизные веса), \texttt{-\/-tag} ставит Hub-тег на коммит.
+
+Проверка публикации --- не «веса загрузились», а «пользователь повторил первый запрос». В карточке должна быть команда, которая поднимает сервер и отправляет один \texttt{POST\ /v1/systemone}; на чистой машине она обязана уложиться в пару минут после скачивания весов. Если для этого нужно прочитать три внутренних документа, релиз ещё не готов.
+
+Версионирование внутри размера --- это теги Hub, а не новые имена репозиториев. \texttt{jaredpalmer/kev-4b} может иметь теги \texttt{v0.1}, \texttt{v0.2}, \texttt{r10}; \texttt{-\/-run} и \texttt{-\/-base} понимают \texttt{org/name@tag}. Так старые числа остаются воспроизводимыми: отчёт ссылается на ревизию, а не на «текущий main».
+
+\begin{kevcallout}{Практика}{practice}
+Не публикуйте кандидата в основную ветку до confirmation. Сначала \texttt{-\/-revision\ candidate-\textless{}round\textgreater{}}, прогоните serving-проверку (\texttt{tests/test\_model.py} или \texttt{modal\_app.py::serving}), и только потом тег на основной ветке. Откат тогда --- это переключение тега, а не перезапись весов.
+\end{kevcallout}
+
+\section{Rollback и жизненный цикл версии}
+
+У релиза должен быть план отката до того, как он случился. Минимальный вариант: предыдущий тег остаётся на Hub, сервер умеет запускаться с \texttt{-\/-run\ org/name@previous-tag}, а модель-карта хранит обе версии и причину замены. Для self-hosted endpoint это означает, что конфиг с тегом лежит в репозитории, а не в голове дежурного.
+
+После релиза полезно сохранить не только веса, но и \textbf{read panel}. Панель, на которой кандидат подтверждён, становится regression-набором для следующей версии. Это не делает её test'ом заново; она просто ловит регрессии. В Kev так и происходит: прочитанные панели переходят в selection/regression, а locked test остаётся одноразовым.
+
+Что делать, если после релиза обнаружилась ошибка в данных или коде? Не переписывать frozen suite. Исправление --- это новая версия данных с новым manifest и новой ревизией, а старые отчёты помечаются как относящиеся к старой версии. Если ошибка в коде оценки, это отдельный PR с \texttt{kev-verify} и \texttt{tests/test\_rounds.py}; только после него можно пересчитывать числа.
+
+\section{Статистические ловушки}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Ловушка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как выглядит
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как избежать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Pooling без весов & «средняя accuracy по suite'ам» без указания micro/macro & писать \texttt{micro} или \texttt{macro} и считать оба \\
+Selection на test & «посмотрели test, выбрали лучший из трёх» & test только после правила, один кандидат \\
+Маленькая панель & guard ±1 п.п. на 89 строках & пул или отказ от точечного guard \\
+Один seed & лидерство +0.8 п.п. & несколько seeds или интервал \\
+Разные популяции & один чекпоинт отклонил 13 записей, другой 0 & считать rejected отдельно и сообщать \\
+Temperature mismatch & кандидат на T=1.0, релиз на T=1.38 & served against served \\
+Повторные чтения & «ещё один взгляд на locked» & read-once, запись стадии \\
+Multiple comparisons & 20 guard'ов, один «значим» случайно & заранее зарегистрированные критерии \\
+McNemar без контекста & p=0.013, но +12/−2 на 1 000 & смотреть размер эффекта и интервал \\
+Смена метрики & accuracy не выросла, взяли Brier & метрика решения фиксируется до запуска \\
+\end{longtable}
+
+Последняя ловушка самая коварная. Если правило записано после результата, почти всегда можно найти метрику, на которой кандидат «лучше». Поэтому в Kev правило и spec коммитятся до обучения; commit time и есть registration time. В своём проекте сделайте то же самое хотя бы в виде файла \texttt{decision.md} с датой и критерием. Это дёшево и спасает от самообмана.
+
+\section{Что считать провалом релиза}
+
+Релиз останавливается не только тогда, когда кандидат проиграл primary. Есть пять причин, каждой из которых достаточно.
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Выигрыш в пределах шума.} Нижняя граница парной дельты не выше нуля, или интервал накрывает практический ноль. Красивая точка не считается.
+\item
+  \textbf{Выросли уверенные ошибки.} Confident error rate или доля ошибок с \texttt{confidence\ \textgreater{}=\ 0.9} ухудшились сильнее зарегистрированного guard'а. Для продукта это часто важнее accuracy.
+\item
+  \textbf{Калибровка сломала пороги.} ECE/Brier ухудшились настолько, что выбранный порог автоматизации перестал давать обещанный coverage@error.
+\item
+  \textbf{Latency или VRAM не влезают.} Модель проходит качество, но не обслуживается на целевом железе с нужной конкурентностью.
+\item
+  \textbf{Нарушен протокол.} Test прочитан повторно, кандидат выбран после результата, locked-партиция использовалась для настройки.
+\end{itemize}
+
+Провал --- это результат, а не повод спрятать запуск. Запишите, какой критерий не прошёл, на каких строках и с каким интервалом. Следующий человек начнёт с этого места, а не с нуля.
+
+\section*{Что запомнить}
+
+Read-out на development называет кандидата, но не доказывает релиз. Confirmation читает test и locked по одному разу на стадию; \texttt{-\/-allow-test} вне этой стадии сжигает панель. Решение принимается по нижней границе парного record-clustered bootstrap (2 000 ресемплов, seed 0, micro), а guard'ы должны быть по размеру suite. Один кандидат на размер --- прошедший правило с лучшим рангом; атрибуционные плечи не выбираются. Перед публикацией фиксируются провенанс, температура, модель-карта и \texttt{docs/claims.json}; откат --- это тег, а не перезапись.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите \texttt{runs/r19-readout/round19.json} (или любой read-out) и выпишите для одного плеча все критерии, их значения и границы. Какие из них провалились бы, если бы интервал расширился на 1 п.п.?
+\item
+  Посчитайте \texttt{paired\_bootstrap} для accuracy на двух прогонах \texttt{runs/smoke} с разными seed. Сколько строк нужно, чтобы дельта 1 п.п. стала различимой?
+\item
+  Откройте \texttt{docs/claims.json}, выберите три записи и пройдите по \texttt{source}/\texttt{path} вручную. Совпадают ли числа? Запустите \texttt{scripts/verify\_claims.py}.
+\item
+  Прочитайте \texttt{kev/rounds.py::confirm} и \texttt{readout}. Объясните, почему verdict пишется отдельно и почему read-out не должен читать test.
+\item
+  Возьмите 1 000 строк, исправьте 12 и сломайте 2. Посчитайте точный McNemar p-value. Сравните с p-value для 5 и 2.
+\item
+  Составьте release-чек-лист для своего проекта: провенанс, температура, карточка, тег, откат. Чего в нём не хватает по сравнению с таблицей 41.5?
+\item
+  Придумайте guard, который на вашей панели не может сработать. Переформулируйте его на пуле или откажитесь от него.
+\end{enumerate}

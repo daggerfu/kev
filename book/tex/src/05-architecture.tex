@@ -1,0 +1,518 @@
+Один инцидент может породить сразу несколько решений: какой команде его отдать, нужен ли человек on-call прямо сейчас, насколько он срочный. Если гонять языковую модель отдельно на каждый вопрос, вы платите за несколько прогонов и парсинг несколько раз и при этом не получаете гарантий, что ответы сравнимы между собой. Decision-модель решает другую задачу: она читает общий \texttt{state}, получает типизированные вопросы с вариантами и возвращает распределение вероятностей по вариантам каждого вопроса за один проход кодировщика.
+
+В этой главе мы разберём механику этого прохода на уровне Kev. Кодовая опорная точка --- \texttt{kev/model.py}; API-слой, который превращает запрос System One в внутреннюю запись, живёт в \texttt{kev/api.py} и разбирается подробнее в главах 9--11. Здесь важна геометрия вычисления: как из текста получаются тензоры, как устроено mask-правило внимания, почему вопросы изолированы, где именно читаются логиты и почему гибридные слои DeltaNet меняют форму прогона.
+
+\section{Общий конвейер}
+
+Конвейер Kev можно описать одной цепочкой:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state + questions + options
+        │
+        ▼
+tokenizer + delimiters        (kev/model.py: encode)
+        │
+        ├─ ids / seg / pos / opt
+        ▼
+backbone forward pass         (packed mask или row form)
+        │
+        ├─ hidden state на каждом \PYGZlt{}/opt\PYGZgt{}
+        └─ hidden state на \PYGZlt{}decide\PYGZgt{}
+                │
+                ▼
+        PointerHead: q(decide) · k(option) / sqrt(dp)
+                │
+                ▼
+             softmax
+                │
+                ▼
+   probabilities / choice / noul / score
+\end{Verbatim}
+\end{kevcodebox}
+
+Внешне это похоже на классификатор, но есть два отличия. Во-первых, варианты ответа не зашиты в веса: они приходят в запросе и кодируются вместе с вопросом. Во-вторых, модель не порождает текст ответа. Она вычисляет скрытые состояния на заранее определённых граничных токенах и превращает их в логиты через небольшую pointer-голову.
+
+Для запроса из главы 1 \texttt{state} --- это письмо клиента, а вопросы --- \texttt{route} (choice), \texttt{refund} (noul), \texttt{urgency} (score). После \texttt{api.to\_record()} каждый вопрос уже содержит инструкцию и список вариантов в текстовом виде. Дальше \texttt{encode()} собирает одну последовательность токенов с сегментами.
+
+\begin{kevcallout}{Практика}{practice}
+Думайте о decision-модели как о «скорере вариантов». Она хороша там, где вы можете честно перечислить кандидатов. Если кандидатов нельзя перечислить, проблема обычно относится не к pointer head, а к постановке задачи (глава 8).
+\end{kevcallout}
+
+\section{State prefix и изоляция вопросов}
+
+\texttt{encode()} в \texttt{kev/model.py} строит последовательность в два этапа. Сначала идёт state-префикс:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYGZlt{}state\PYGZgt{}  ...токены state...
+\end{Verbatim}
+\end{kevcodebox}
+
+Затем для каждого вопроса добавляется отдельная ветка:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYGZlt{}q\PYGZgt{} инструкция \PYGZlt{}opt\PYGZgt{} вариант 1 \PYGZlt{}/opt\PYGZgt{} \PYGZlt{}opt\PYGZgt{} вариант 2 \PYGZlt{}/opt\PYGZgt{} ... \PYGZlt{}decide\PYGZgt{}
+\end{Verbatim}
+\end{kevcodebox}
+
+В коде state получает сегмент \texttt{0}, а вопрос номер \texttt{k} --- сегмент \texttt{k}. Позиции (\texttt{pos}) начинаются с нуля для state и снова отсчитываются от длины state для каждой вопросной ветки. Это важно: ветки вопросов делят общий префикс, но не продолжают позиции друг друга.
+
+Минимальный пример на уровне структуры:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+ids:  [S,  s1, s2, s3, Q,  i1, i2, O,  a1, C,  O,  b1, C,  D,  Q,  i1, i2, O,  x1, C,  O,  y1, C,  D]
+seg:  [0,  0,  0,  0,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2]
+pos:  [0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 4,  5,  6,  7,  8,  9,  10, 11, 12, 13]
+opt:  [\PYGZhy{}1,\PYGZhy{}1,\PYGZhy{}1,\PYGZhy{}1, \PYGZhy{}1,\PYGZhy{}1,\PYGZhy{}1,  0,  0,  0,  1,  1,  1, \PYGZhy{}2, \PYGZhy{}1,\PYGZhy{}1,\PYGZhy{}1,  0,  0,  0,  1,  1,  1, \PYGZhy{}2]
+                          \PYGZca{}option 0\PYGZca{}     \PYGZca{}option 1\PYGZca{}   \PYGZca{}D        \PYGZca{}option 0\PYGZca{}     \PYGZca{}option 1\PYGZca{}   \PYGZca{}D
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь \texttt{S/Q/O/C/D} --- условные обозначения специальных токенов \texttt{\textless{}state\textgreater{}}, \texttt{\textless{}q\textgreater{}}, \texttt{\textless{}opt\textgreater{}}, \texttt{\textless{}/opt\textgreater{}}, \texttt{\textless{}decide\textgreater{}}. Массив \texttt{opt} хранит принадлежность токена варианту внутри вопроса: \texttt{-1} для state/инструкции, \texttt{0..K-1} для спанов вариантов, \texttt{-2} для \texttt{\textless{}decide\textgreater{}}.
+
+Такая раскладка даёт нужный инвариант: вопрос 2 видит state и свои токены, но не видит токены вопроса 1. Следовательно, добавление нового вопроса не должно менять logits уже существующих вопросов при той же реализации и тех же весах. Это свойство Kev проверяет тестами на изоляцию (\texttt{tests/test\_model.py}, \texttt{tests/test\_mlx.py}) и использует как контракт serving-а.
+
+\begin{kevcallout}{Ловушка}{trap}
+Изоляция действует между вопросами, но не между вариантами одного вопроса. Внутри вопроса option 2 видит option 1 в обычном packed-режиме, потому что оба принадлежат одному сегменту. Поэтому порядок вариантов может влиять на результат. Отдельный режим \texttt{option\_isolation} делает варианты независимыми, но в Kev он доступен только для attention-only packed-формы и не используется для гибридных backbone-ов.
+\end{kevcallout}
+
+\section{Как устроено causal masking}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{assets/block-causal-mask.png}
+\caption{Упрощённая block-causal mask: зелёное --- внимание разрешено, красное --- запрещено. Ветки вопросов видят общий state, но не видят друг друга.}
+\end{figure}
+
+Чтобы понять mask в decision-модели, полезно начать с обычного языкового моделирования.
+
+\subsection*{Обычное LM causal mask}
+
+Обычная causal (причинная) mask в decoder-LM решает одну задачу: предсказать следующий токен. Токен на позиции \texttt{t} может смотреть только на токены \texttt{0..t}, но не на будущее. Для последовательности из 6 токенов маска выглядит так:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+            keys (на что смотрим)
+            t0 t1 t2 t3 t4 t5
+query t0 [  1  0  0  0  0  0 ]
+query t1 [  1  1  0  0  0  0 ]
+query t2 [  1  1  1  0  0  0 ]
+query t3 [  1  1  1  1  0  0 ]
+query t4 [  1  1  1  1  1  0 ]
+query t5 [  1  1  1  1  1  1 ]
+\end{Verbatim}
+\end{kevcodebox}
+
+Это нижнетреугольная матрица. Она идеальна для next-token prediction: модель не подглядывает ответ. Но для decision-модели одного этого мало.
+
+\subsection*{Почему обычной causal mask недостаточно}
+
+Представьте, что мы просто склеили в одну строку state и два вопроса:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[state] [question 1 + options] [question 2 + options]
+\end{Verbatim}
+\end{kevcodebox}
+
+Обычная causal mask разрешит токенам question 2 видеть question 1, потому что question 1 находится слева. Это создаёт три проблемы:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Утечка между вопросами.} Ответ на вопрос 2 может зависеть от формулировки и порядка question 1.
+\item
+  \textbf{Нестабильность.} Добавили новый вопрос в запрос --- изменились logits старых вопросов.
+\item
+  \textbf{Подглядывание вариантов.} Внутри одного вопроса поздний вариант видит ранний, а нам иногда нужно контролировать это отдельно.
+\end{enumerate}
+
+Decision-модели нужен не просто «не смотреть в будущее», а более точное правило: \emph{кто кому полезен и кто кому запрещён}.
+
+\subsection*{Block-causal mask в Kev}
+
+Kev строит packed последовательность: сначала state prefix, затем отдельная branch для каждого вопроса.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[S state tokens] [Q1 instruction + options + decide] [Q2 instruction + options + decide]
+\end{Verbatim}
+\end{kevcodebox}
+
+Правило внимания (block-causal mask) звучит просто:
+
+\begin{itemize}
+\tightlist
+\item
+  токен state видит только state слева от себя (обычная causal внутри prefix);
+\item
+  токен question branch видит state prefix и предыдущие токены \textbf{своей} branch;
+\item
+  токен question branch \textbf{не видит} другие question branches;
+\item
+  \texttt{decide} видит instruction и option spans своего вопроса (и state через prefix).
+\end{itemize}
+
+В виде схемы (1 --- можно смотреть, 0 --- нельзя):
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+            keys →
+          S  S  S  Q1 Q1 Q1 Q1 Q2 Q2 Q2 Q2
+        S 1  0  0  0  0  0  0  0  0  0  0
+        S 1  1  0  0  0  0  0  0  0  0  0
+queries S 1  1  1  0  0  0  0  0  0  0  0
+   ↓    Q1 1  1  1  1  0  0  0  0  0  0  0
+        Q1 1  1  1  1  1  0  0  0  0  0  0
+        Q1 1  1  1  1  1  1  0  0  0  0  0
+        Q1 1  1  1  1  1  1  1  0  0  0  0
+        Q2 1  1  1  0  0  0  0  1  0  0  0
+        Q2 1  1  1  0  0  0  0  1  1  0  0
+        Q2 1  1  1  0  0  0  0  1  1  1  0
+        Q2 1  1  1  0  0  0  0  1  1  1  1
+\end{Verbatim}
+\end{kevcodebox}
+
+Верхний левый блок --- обычная каузальность по state. Два нижних блока показывают главное: Q1 и Q2 видят state, но не видят друг друга.
+
+\subsection*{Что такое prefix, branch, isolation}
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{State prefix} --- общий контекст (\texttt{state}), который один и тот же для всех вопросов. Его удобно считать один раз и переиспользовать.
+\item
+  \textbf{Question branch} --- хвост последовательности для одного вопроса: инструкция, варианты, \texttt{decide}.
+\item
+  \textbf{Branch isolation} --- ветки вопросов не читают друг друга. Это защищает независимость ответов.
+\item
+  \textbf{Option isolation} --- более строгий режим: внутри вопроса один вариант не читает другой; \texttt{decide} читает представления вариантов. Это уменьшает зависимость от порядка вариантов, но не бесплатно по реализации.
+\end{itemize}
+
+\subsection*{Таблица «кто кого видит»}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Токен (query)
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Может видеть
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Не может видеть
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+State token & Предыдущие state tokens & Любые question tokens \\
+Instruction token вопроса 1 & State + предыдущие токены вопроса 1 & Question 2, future tokens \\
+Option token вопроса 1 & State + instruction/предыдущие option tokens вопроса 1 & Question 2; другие options при option isolation \\
+\texttt{\textless{}decide\textgreater{}} вопроса 1 & State + instruction + option spans вопроса 1 & Question 2 \\
+Любой токен вопроса 2 & State + предыдущие токены вопроса 2 & Question 1 \\
+\end{longtable}
+
+\subsection*{Как это записано в коде Kev}
+
+В \texttt{kev/model.py} mask строится не «магией attention», а явной проверкой сегментов. Ниже упрощённый фрагмент с комментариями:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{branch\PYGZus{}mask\PYGZus{}batch}\PYG{p}{(}\PYG{n}{segs}\PYG{p}{,} \PYG{n}{device}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{float32}\PYG{p}{,} \PYG{n}{opts}\PYG{o}{=}\PYG{k+kc}{None}\PYG{p}{,} \PYG{n}{length}\PYG{o}{=}\PYG{k+kc}{None}\PYG{p}{)}\PYG{p}{:}
+\PYG{+w}{    }\PYG{l+s+sd}{\PYGZdq{}\PYGZdq{}\PYGZdq{}Строит additive mask [B, 1, L, L] для packed batch.}
+
+\PYG{l+s+sd}{    seg == 0  \PYGZhy{}\PYGZgt{} token относится к state prefix}
+\PYG{l+s+sd}{    seg == k  \PYGZhy{}\PYGZgt{} token относится к вопросу k}
+\PYG{l+s+sd}{    opt == \PYGZhy{}1 \PYGZhy{}\PYGZgt{} instruction/state token}
+\PYG{l+s+sd}{    opt \PYGZgt{}= 0  \PYGZhy{}\PYGZgt{} token внутри option span с индексом opt}
+\PYG{l+s+sd}{    opt == \PYGZhy{}2 \PYGZhy{}\PYGZgt{} \PYGZlt{}decide\PYGZgt{} token}
+\PYG{l+s+sd}{    \PYGZdq{}\PYGZdq{}\PYGZdq{}}
+    \PYG{n}{seg} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{p}{[}\PYG{n}{s} \PYG{o}{+} \PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]} \PYG{o}{*} \PYG{p}{(}\PYG{n}{L} \PYG{o}{\PYGZhy{}} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{s}\PYG{p}{)}\PYG{p}{)} \PYG{k}{for} \PYG{n}{s} \PYG{o+ow}{in} \PYG{n}{segs}\PYG{p}{]}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{device}\PYG{p}{)}
+    \PYG{n}{causal} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tril}\PYG{p}{(}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{ones}\PYG{p}{(}\PYG{n}{L}\PYG{p}{,} \PYG{n}{L}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{bool}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{device}\PYG{p}{)}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} нельзя смотреть в будущее}
+    \PYG{n}{same} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}\PYG{p}{)}      \PYG{c+c1}{\PYGZsh{} тот же сегмент (тот же вопрос)}
+    \PYG{n}{from\PYGZus{}state} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{)}               \PYG{c+c1}{\PYGZsh{} ключ из state prefix}
+    \PYG{n}{allow} \PYG{o}{=} \PYG{n}{causal}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZam{}} \PYG{p}{(}\PYG{n}{same} \PYG{o}{|} \PYG{n}{from\PYGZus{}state}\PYG{p}{)}        \PYG{c+c1}{\PYGZsh{} causal + (state или своя branch)}
+
+    \PYG{k}{if} \PYG{n}{opts} \PYG{o+ow}{is} \PYG{o+ow}{not} \PYG{k+kc}{None}\PYG{p}{:}
+        \PYG{c+c1}{\PYGZsh{} Option isolation: option span видит только свой span;}
+        \PYG{c+c1}{\PYGZsh{} instruction (\PYGZhy{}1) видна, \PYGZlt{}decide\PYGZgt{} (\PYGZhy{}2) может видеть option spans.}
+        \PYG{n}{opt} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{p}{[}\PYG{n}{o} \PYG{o}{+} \PYG{p}{[}\PYG{n}{OPT\PYGZus{}NONE}\PYG{p}{]} \PYG{o}{*} \PYG{p}{(}\PYG{n}{L} \PYG{o}{\PYGZhy{}} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{o}\PYG{p}{)}\PYG{p}{)} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{opts}\PYG{p}{]}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{device}\PYG{p}{)}
+        \PYG{c+c1}{\PYGZsh{} ... дополнительное ограничение на option spans ...}
+        \PYG{k}{pass}
+
+    \PYG{n}{mask} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{zeros}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{l+m+mi}{1}\PYG{p}{,} \PYG{n}{L}\PYG{p}{,} \PYG{n}{L}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{dtype}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{device}\PYG{p}{)}
+    \PYG{n}{mask}\PYG{o}{.}\PYG{n}{masked\PYGZus{}fill\PYGZus{}}\PYG{p}{(}\PYG{o}{\PYGZti{}}\PYG{n}{allow}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]}\PYG{p}{,} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{finfo}\PYG{p}{(}\PYG{n}{dtype}\PYG{p}{)}\PYG{o}{.}\PYG{n}{min}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} запрещённые позиции \PYGZhy{}\PYGZgt{} \PYGZhy{}inf}
+    \PYG{k}{return} \PYG{n}{mask}
+\end{Verbatim}
+\end{kevcodebox}
+
+Комментарий к сути: \texttt{causal} запрещает будущее, а \texttt{same\ \textbar{}\ from\_state} запрещает чужие ветки. Это и есть block-causal правило.
+
+\subsection*{Почему DeltaNet/гибридные слои требуют row form}
+
+Для обычного attention слоя mask достаточно: если токен запрещён, он не попадёт в attention weights. Но у гибридных Qwen3.5 есть линейные/recurrent слои (Gated DeltaNet), которые обновляют внутреннее состояние по последовательности. Их нельзя «заставить забыть» уже просмотренный токен одной маской attention.
+
+Поэтому Kev выбирает форму прогона:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{rows\PYGZus{}form}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} Hybrid backbone (Gated DeltaNet) не может честно выполнить packed block\PYGZhy{}causal mask.}
+    \PYG{c+c1}{\PYGZsh{} Тогда каждый вопрос прогоняется отдельной causal row: state + question branch.}
+    \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{hybrid} \PYG{o+ow}{or} \PYG{n+nb}{max}\PYG{p}{(}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{e}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)} \PYG{k}{for} \PYG{n}{e} \PYG{o+ow}{in} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{,} \PYG{n}{default}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{SERVE\PYGZus{}MAX\PYGZus{}PACKED}
+\end{Verbatim}
+\end{kevcodebox}
+
+Row form для двух вопросов выглядит так:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+row 1: [state] [question 1 branch]
+row 2: [state] [question 2 branch]
+\end{Verbatim}
+\end{kevcodebox}
+
+Это дороже (state считается повторно), но семантически корректно: вопрос 2 физически не находится в той же recurrent-последовательности, что question 1.
+
+\section{Почему гибридные и рекуррентные слои требуют row form}
+
+У Qwen3.5/Qwen3.8 в Kev есть гибридные конфигурации: часть слоёв --- обычное attention, часть --- Gated DeltaNet (линейное attention/рекуррентный путь). Проблема в том, что рекуррентный слой обновляет своё состояние последовательно по токенам. Ему недостаточно «запретить» чтение чужого токена в маске внимания: само состояние уже прошло через этот токен.
+
+Именно поэтому \texttt{DecisionModel} в \texttt{kev/model.py} выбирает режим по конфигурации:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Условие
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Форма прогона
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Почему
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+attention-only backbone, packed длина в пределах лимита & packed block-causal mask & Один проход по \texttt{{[}S,\ Q1,\ Q2,\ ...{]}} с маской \\
+hybrid backbone (есть DeltaNet) & row form & Рекуррентные слои не соблюдают произвольную block-causal маску \\
+attention-only, но packed слишком длинный & row form & Маска \texttt{{[}L,\ L{]}} и активации становятся дорогими \\
+\end{longtable}
+
+В row form каждая question-ветка превращается в отдельную каузальную строку:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+row 1: [state tokens] + [question 1 branch]
+row 2: [state tokens] + [question 2 branch]
+row 3: [state tokens] + [question 3 branch]
+\end{Verbatim}
+\end{kevcodebox}
+
+Функция \texttt{rows\_of()} раскладывает packed encoding на state и список веток. Для каждой ветки она возвращает ids, позиции и локальные индексы \texttt{decide}/\texttt{opts}. Дальше \texttt{forward\_rows\_batch()} прогоняет такие строки батчем. С точки зрения ответа это эквивалентно packed-форме для того вопроса: строка содержит ровно те токены, которые вопросу разрешено видеть.
+
+Цена row form --- повторное вычисление state для каждой строки. Поэтому в training/serving Kev использует дополнительные оптимизации: общий state-prefix в training (\texttt{shared\_prefix} в гибридном full-weight пути) и prefix cache в serving. Детали реализации этих оптимизаций относятся к главам 11--13; на уровне архитектуры достаточно помнить, что row form --- это не другой контракт, а другой способ соблюсти тот же контракт изоляции.
+
+\section{Pointer head и границы вариантов}
+
+После forward pass у модели есть скрытое состояние \texttt{h\_t} для каждого токена. Decision-модель не берёт logits по словарю. Вместо этого она читает два вида граничных состояний:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{h\_\{\textless{}/opt\textgreater{}\}} --- состояние в конце каждого варианта;
+\item
+  \texttt{h\_\{\textless{}decide\textgreater{}\}} --- состояние точки решения вопроса.
+\end{itemize}
+
+\texttt{PointerHead} в \texttt{kev/model.py} --- это две линейные проекции:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+q = W\PYGZus{}q * h\PYGZus{}decide
+k\PYGZus{}i = W\PYGZus{}k * h\PYGZus{}\PYGZob{}option\PYGZus{}i\PYGZcb{}
+z\PYGZus{}i = (q · k\PYGZus{}i) / sqrt(dp)
+p = softmax(z / T)          \PYGZsh{} T применяется только в eval mode
+\end{Verbatim}
+\end{kevcodebox}
+
+По умолчанию \texttt{dp=256} (\texttt{head\_dim}). Температура \texttt{T} хранится в голове (\texttt{self.temperature}) и применяется только когда модель в \texttt{eval()} и \texttt{T\ !=\ 1.0}. Это удобно для serving: один и тот же checkpoint может отдавать сырой логитный скоринг при \texttt{T=1.0} или откалиброванные вероятности при fitted temperature.
+
+Важно, что \texttt{PointerHead} считает скор только по вариантам текущего вопроса. В коде \texttt{forward()}/\texttt{forward\_rows\_batch()} берут \texttt{enc{[}"decide\_idx"{]}} и \texttt{enc{[}"opt\_idx"{]}} и вызывают голову отдельно для каждого вопроса. В батчевом serving-пути есть \texttt{many()}, который считает много вопросов за один проход, но семантика та же: каждый logit --- это совместимость \texttt{\textless{}decide\textgreater{}} с конкретным \texttt{\textless{}/opt\textgreater{}}.
+
+Почему граница --- именно \texttt{\textless{}/opt\textgreater{}}, а не первый токен варианта? Потому что к концу варианта каузальный кодировщик уже увидел весь текст этого варианта. Для \texttt{\textless{}decide\textgreater{}} аналогично: это позиция, где модель уже увидела инструкцию и все варианты вопроса.
+
+\section{Сквозной пример формы тензоров}
+
+Разберём игрушечный запрос с одним state и двумя вопросами.
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{state}: «Оплата прошла дважды» → после токенизации, скажем, 6 токенов плюс \texttt{\textless{}state\textgreater{}}.
+\item
+  Вопрос 1 (\texttt{choice}): 2 варианта, ветка после state --- 18 токенов.
+\item
+  Вопрос 2 (\texttt{noul}): 2 варианта (\texttt{no/yes}), ветка --- 14 токенов.
+\end{itemize}
+
+Пусть tokenizer дал такие длины:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Часть
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Длина, токены
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Комментарий
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+state prefix & 7 & \texttt{\textless{}state\textgreater{}} + 6 токенов текста \\
+branch Q1 & 18 & \texttt{\textless{}q\textgreater{}\ ...\ \textless{}opt\textgreater{}\ ...\ \textless{}/opt\textgreater{}\ \textless{}opt\textgreater{}\ ...\ \textless{}/opt\textgreater{}\ \textless{}decide\textgreater{}} \\
+branch Q2 & 14 & \texttt{\textless{}q\textgreater{}\ ...\ \textless{}opt\textgreater{}\ ...\ \textless{}/opt\textgreater{}\ \textless{}opt\textgreater{}\ ...\ \textless{}/opt\textgreater{}\ \textless{}decide\textgreater{}} \\
+packed total & 39 & \texttt{7\ +\ 18\ +\ 14} \\
+\end{longtable}
+
+Тогда packed encoding даёт:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+ids: [39]
+seg: [39]          \PYGZsh{} значения 0,1,1,...,2,2,...
+pos: [39]          \PYGZsh{} 0..6 для state, затем 7..24 для Q1, затем 7..20 для Q2
+opt: [39]          \PYGZsh{} \PYGZhy{}1 / 0 / 1 / \PYGZhy{}2
+decide\PYGZus{}idx: [24, 38]          \PYGZsh{} пример: последние позиции веток
+opt\PYGZus{}idx:    [[17, 23], [33, 37]]
+\end{Verbatim}
+\end{kevcodebox}
+
+Если \texttt{B=1}, backbone на packed-форме получает:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+input\PYGZus{}ids:      [1, 39]
+position\PYGZus{}ids:   [1, 39]
+attention\PYGZus{}mask: [1, 1, 39, 39]   \PYGZsh{} блочно\PYGZhy{}каузальная additive mask
+last\PYGZus{}hidden:    [1, 39, H]       \PYGZsh{} H = hidden\PYGZus{}size backbone
+\end{Verbatim}
+\end{kevcodebox}
+
+Дальше pointer head читает:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+h\PYGZus{}decide(Q1) = last\PYGZus{}hidden[0, 24]      \PYGZhy{}\PYGZgt{} [H]
+h\PYGZus{}opts(Q1)   = last\PYGZus{}hidden[0, [17,23]] \PYGZhy{}\PYGZgt{} [2, H]
+logits(Q1)   = head(h\PYGZus{}decide, h\PYGZus{}opts)  \PYGZhy{}\PYGZgt{} [2]
+
+h\PYGZus{}decide(Q2) = last\PYGZus{}hidden[0, 38]      \PYGZhy{}\PYGZgt{} [H]
+h\PYGZus{}opts(Q2)   = last\PYGZus{}hidden[0, [33,37]] \PYGZhy{}\PYGZgt{} [2, H]
+logits(Q2)   = [2]
+\end{Verbatim}
+\end{kevcodebox}
+
+В row form тот же запрос стал бы двумя строками:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+row 1: ids length 7+18 = 25, pos restarts at 7
+row 2: ids length 7+14 = 21, pos restarts at 7
+
+batched rows \PYGZhy{}\PYGZgt{} input\PYGZus{}ids [2, 25] (после padding)
+hidden row 1 \PYGZhy{}\PYGZgt{} [25, H]
+hidden row 2 \PYGZhy{}\PYGZgt{} [21, H] (без padding)
+\end{Verbatim}
+\end{kevcodebox}
+
+Readout при этом идентичен по смыслу: для каждой строки берутся локальные индексы \texttt{decide} и \texttt{opts} внутри этой строки.
+
+\section{Проектные решения и компромиссы}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Решение в Kev
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что даёт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Цена/ограничение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где смотреть
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Общий state prefix & Вопросы смотрят на один и тот же контекст & Длинный state удорожает каждый вопрос & \texttt{encode()}, \texttt{rows\_of()} \\
+Изоляция вопросов по сегментам/строкам & Ответ одного вопроса не зависит от других вопросов & Нужна mask-логика или row form & \texttt{branch\_mask\_batch()}, \texttt{forward\_rows\_batch()} \\
+Pointer head вместо генерации & Фиксированный формат ответа, нет декодера & Нужны заранее перечисленные варианты & \texttt{PointerHead}, \texttt{api.to\_answers()} \\
+Packed mask для attention-only & Один проход на несколько вопросов & Маска \texttt{L\ x\ L}; не подходит для DeltaNet & \texttt{rows\_form()}, \texttt{hidden\_batch()} \\
+Row form для hybrid/длинных packed & Корректность на Qwen3.5/3.8 и ограничение памяти & Повторяет state; нужен prefix cache/батчинг & \texttt{forward\_rows\_batch()}, \texttt{rows\_per\_pass()} \\
+Температура только в eval mode & Serving может калибровать вероятности без смены argmax & Это не исправляет плохую модель & \texttt{PointerHead.forward()}, глава 6 \\
+Переиспользование спец-токенов Qwen & Не нужно растить embedding-матрицу & Пользовательский текст надо санитизировать & \texttt{SPECIAL}, \texttt{user\_tokens()}, глава 10 \\
+\end{longtable}
+
+Этот набор решений объясняет, почему Kev выглядит «маленьким» поверх большого backbone. Самый сложный объект здесь не генератор, а дисциплина представления входа: где заканчивается вариант, где читается решение, кто на кого может смотреть.
+
+\section{Как читать код Kev по этой главе}
+
+Если вы откроете \texttt{kev/model.py} после этой главы, полезно идти в таком порядке:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \texttt{encode()} --- понять, какие поля попадают в encoding.
+\item
+  \texttt{branch\_mask\_batch()} --- увидеть, как код выражает инвариант изоляции.
+\item
+  \texttt{rows\_of()} и \texttt{rows\_form()} --- понять переход к row form.
+\item
+  \texttt{PointerHead} --- увидеть, где logits превращаются в score вариантов.
+\item
+  \texttt{DecisionModel.forward\_batch()} --- точка выбора между packed и row путём.
+\end{enumerate}
+
+Тонкие детали намеренно оставлены следующим главам: токенизация и лимиты контекста --- глава 10, устройство \texttt{DecisionModel}/LoRA/полных весов --- глава 11, checkpoint и backend-выбор --- глава 12, prefix cache и batching --- глава 13.
+
+\begin{kevcallout}{Под капотом}{accent}
+В serving-пути Kev различает «старый prefix есть в кэше» и «prefix надо создать». Для row-form запроса cache miss означает отдельный проход по state, после которого ветки вопросов дочитываются как продолжения этого prefix. Это сохраняет смысл row form, но убирает лишнюю стоимость «пересчитать state на каждый вопрос».
+\end{kevcallout}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите запрос с одним \texttt{state} и тремя вопросами. Нарисуйте от руки \texttt{seg} и \texttt{pos} для первых 20--30 токенов. Проверьте, что позиции вопросов начинаются с длины state, а не с нуля и не с конца предыдущего вопроса.
+\item
+  Возьмите один \texttt{choice}-вопрос с 4 вариантами и выпишите, какие скрытые состояния попадут в pointer head. Какие индексы будет содержать \texttt{opt\_idx}, а какой --- \texttt{decide\_idx}?
+\item
+  Смоделируйте ситуацию с длинным state: почему packed-форма становится дорогой даже на attention-only backbone? Какой лимит в \texttt{kev/model.py} напрямую относится к этой проблеме?
+\item
+  Объясните своими словами, почему attention-mask недостаточна для DeltaNet-слоёв. В ответе используйте различие «разрешённое чтение ключа» и «внутреннее состояние после последовательного обновления».
+\item
+  Сравните два режима: обычный packed и \texttt{option\_isolation}. Какой инвариант даёт второй режим и какую цену вы за него платите?
+\item
+  Откройте \texttt{tests/test\_model.py} и найдите проверку эквивалентности row-form и packed-form. Какая часть контракта в ней защищается?
+\end{enumerate}

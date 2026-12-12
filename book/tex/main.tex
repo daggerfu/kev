@@ -1,0 +1,25 @@
+% Trial build: cover + contents + chapter 1.
+% The final main.tex is generated from book.yaml; this file is the preview.
+\input{tex/preamble}
+
+\begin{document}
+
+% ---- cover ---------------------------------------------------------------
+\newgeometry{margin=0pt}
+\thispagestyle{empty}
+\noindent
+\includegraphics[width=\paperwidth,height=\paperheight]{assets/cover-user.png}
+\restoregeometry
+\clearpage
+
+% ---- front matter --------------------------------------------------------
+\pagenumbering{roman}
+\tableofcontents
+\clearpage
+
+% ---- chapter 1 -----------------------------------------------------------
+\pagenumbering{arabic}
+\kevchapter{Глава 1}{Что такое decision model}
+\input{tex/src/01-decision-models}
+
+\end{document}

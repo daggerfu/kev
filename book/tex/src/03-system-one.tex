@@ -1,0 +1,754 @@
+Вы уже видели System One в действии: отправили \texttt{state} и несколько вопросов, получили структурированный ответ. Теперь разберём этот контракт по полям. Это важно не только для корректного HTTP-запроса. Контракт определяет, какие решения вы можете выразить, какие ошибки поймает сервер, какие гарантии даёт ответ и где проходит граница ответственности между моделью и вашим кодом.
+
+Система простая: вы описываете ситуацию (\texttt{state}) и список именованных вопросов (\texttt{questions}). Модель возвращает по одному ответу на вопрос (\texttt{answers}) и метаданные запроса. Текст не генерируется, инструмент не вызывается, формат ответа фиксирован типом вопроса. Источник истины для этой главы --- \texttt{kev/api.py}, маршруты \texttt{kev/serve.py} и проверяемое поведение из \texttt{tests/test\_api.py}.
+
+\section{Запрос: два поля и модель}
+
+Минимальный запрос содержит \texttt{state} и \texttt{questions}. Поле \texttt{model} тоже есть в схеме, но в Kev оно сейчас не выбирает другой чекпоинт: сервер загружает одну модель при старте. Тем не менее поле стоит передавать явно --- так запрос совместим с TypeSafe SDK и остаётся самодостаточным в логах.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Shoes arrived two weeks late and in the wrong size. Also I see two charges on my card.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team should handle this message?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Charges, invoices, refunds and payment problems\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Exchanges, wrong items and damaged goods\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}technical\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}App errors, integrations and account access\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Схема запроса в \texttt{kev/api.py} описана так:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Обязательное
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ограничение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{state} & \texttt{str\ \textbar{}\ dict\ \textbar{}\ list\ \textbar{}\ int\ \textbar{}\ float\ \textbar{}\ bool\ \textbar{}\ null} & да & содержимое, которое модель будет оценивать \\
+\texttt{model} & строка & нет, по умолчанию \texttt{kev-latest} & имя модели в контракте \\
+\texttt{questions} & словарь \texttt{id\ -\textgreater{}\ question} & да & минимум один вопрос \\
+\end{longtable}
+
+Имена вопросов (\texttt{route}, \texttt{refund}, \texttt{urgency} в примерах) --- ваши ключи. Модель их не «понимает» как инструкцию; она читает \texttt{instructions} и \texttt{criteria}. Ключ нужен вызывающему коду: по нему ответ попадает в нужное место. Делайте ключи стабильными и машиночитаемыми, как имена полей в API.
+
+\section{State: строка или структура}
+
+\texttt{state} --- это свидетельство, на основе которого принимается решение. Самый простой вариант --- строка. Но контракт принимает и JSON-объект, и массив, и скалярные значения. Это не означает, что модель «понимает JSON» особым образом: перед кодированием структура разворачивается в плоский текст функцией \texttt{render()} из \texttt{kev/api.py}.
+
+Правила развёртки простые:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{None} превращается в пустую строку.
+\item
+  строка, число или boolean становятся строкой (\texttt{str(v)}).
+\item
+  список становится маркированным списком с \texttt{-}.
+\item
+  объект становится набором строк \texttt{ключ:\ значение}; вложенные объекты и списки печатаются с отступом.
+\end{itemize}
+
+Пример: объект
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}ticket\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}channel\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}email\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}body\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}I was charged twice. Please fix this ASAP.\PYGZdq{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}customer\PYGZus{}tier\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}pro\PYGZdq{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+будет виден модели как текст
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+ticket:
+  channel: email
+  body: I was charged twice. Please fix this ASAP.
+customer\PYGZus{}tier: pro
+\end{Verbatim}
+\end{kevcodebox}
+
+Имена полей сохраняются как метки. Это удобно: можно передать документ, метаданные, историю переписки и отдельные факты в одном \texttt{state}, не собирая всё вручную в одну строку. Но есть ловушка: модель не получает исходную JSON-структуру как типы. Для неё это текст. Если смысл зависит от структуры (например, различие между \texttt{"false"} и \texttt{false}), лучше сделать это явным в тексте или в инструкциях вопроса.
+
+\begin{kevcallout}{Практика}{practice}
+Используйте объектный \texttt{state}, когда хотите назвать поля для человека и для модели одновременно: \texttt{subject}, \texttt{body}, \texttt{customer\_plan}, \texttt{language}, \texttt{policy\_version}. Это делает запрос читаемым и снижает риск, что важная часть контекста потеряется в длинной строке.
+\end{kevcallout}
+
+\section{Вопрос: тип, инструкция, критерии}
+
+Каждый вопрос --- объект с полями \texttt{type}, \texttt{instructions} и \texttt{criteria}. Поле \texttt{instructions} необязательное на уровне схемы (SDK его иногда опускает), но на практике его стоит всегда заполнять: без инструкции модель опирается только на \texttt{state} и названия вариантов.
+
+\texttt{instructions} и значения внутри \texttt{criteria} тоже могут быть строкой, объектом или массивом --- они проходят через тот же \texttt{render()}. Это позволяет писать не только короткую формулировку, но и структурированную рубрику:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}question\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which returns topic is the customer asking about?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}focus\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Classify the information the customer wants.\PYGZdq{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}return\PYGZus{}policy\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}what\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Whether and how an item can be returned\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}not\PYGZus{}for\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Progress of a return already sent\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}examples\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}Can I return shoes I\PYGZsq{}ve worn once?\PYGZdq{}}\PYG{p}{]}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}return\PYGZus{}status\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}what\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Progress of a return already sent\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}not\PYGZus{}for\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Whether and how an item can be returned\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}examples\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}Has my return arrived yet?\PYGZdq{}}\PYG{p}{]}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Такой запрос валиден: \texttt{tests/test\_api.py} проверяет именно этот случай. Внутри Kev он превращается в обычный текст вопроса и текст опций. Структура полезна вам как автору схемы: она заставляет явно описать, что относится к варианту, а что нет.
+
+\section{Три типа вопросов}
+
+В System One есть три типа. Все они сводятся к одному механизму: модель оценивает конечный список вариантов и возвращает распределение вероятностей. Разница в том, как варианты задаются и как интерпретируется результат.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+\texttt{criteria}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ответ
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда использовать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{noul} & объект с необязательными ключами \texttt{true}/\texttt{false} или \texttt{null} & \texttt{noul}: вероятность \texttt{true} & бинарная проверка, флаг, условие \\
+\texttt{choice} & объект \texttt{вариант\ -\textgreater{}\ описание} (описание может быть \texttt{null}) & \texttt{choice}, \texttt{probabilities}, \texttt{confidence} & маршрутизация, категория, выбор действия \\
+\texttt{score} & упорядоченный список уровней & \texttt{score}, \texttt{legend}, \texttt{probabilities}, \texttt{confidence} & срочность, риск, тон, качество, рейтинг \\
+\end{longtable}
+
+\subsection*{Noul}
+
+\texttt{noul} --- вопрос да/нет. В критериях можно не передавать описания вообще, передать \texttt{null} или дать текст для \texttt{true} и \texttt{false}. Внутри \texttt{kev/api.py} это всегда превращается в два варианта: \texttt{no} и \texttt{yes} (с описаниями, если они есть). Ответ содержит только вероятность \texttt{true}.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Is this ticket about billing?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}true\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Explicitly about charges\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}false\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Not about charges\PYGZdq{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.93}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Число здесь --- условный пример формы ответа. Смысл поля: насколько модель считает верным вариант \texttt{true}. Вероятность \texttt{false} не дублируется, потому что она равна \texttt{1\ -\ noul}.
+
+Если описание для одной стороны лишнее, его можно опустить:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}needs\PYGZus{}human\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Does this case need a human review?\PYGZdq{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\subsection*{Choice}
+
+\texttt{choice} --- выбор одного ключа из словаря. Ключи --- это то, что увидит ваш код; описания --- то, что увидит модель. Описание может быть \texttt{null}, если имя варианта уже достаточно ясное.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}tone\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}What is the customer\PYGZsq{}s tone?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}calm\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}frustrated\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}angry\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}tone\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}frustrated\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.41}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}calm\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.08}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}frustrated\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.61}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}angry\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.31}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{choice} --- это argmax по распределению. \texttt{probabilities} содержат все переданные ключи в том же смысловом пространстве, а значения округляются до 4 знаков после запятой. Сумма должна быть близка к 1; \texttt{tests/test\_api.py} допускает небольшое отклонение при проверке (\texttt{abs\_tol=0.03} на стороне теста).
+
+Ограничение на число вариантов: от 1 до 255 (\texttt{MAX\_OPTIONS\ =\ 255} в \texttt{kev/api.py}). Пустой список, 0 вариантов или 256 вариантов дадут ошибку валидации.
+
+\subsection*{Score}
+
+\texttt{score} --- выбор по упорядоченной шкале. \texttt{criteria} здесь не словарь, а список уровней от низшего к высшему. В ответе Kev возвращает ожидаемое значение индекса уровня, легенду, вероятности по индексам и уверенность.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}urgency\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How urgent is this ticket?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}can wait\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}this week\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}today\PYGZdq{}}\PYG{p}{]}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}urgency\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{1.44}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}legend\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}can wait\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}this week\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}today\PYGZdq{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.00}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.56}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.44}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.78}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{score} --- математическое ожидание номера уровня: \texttt{sum(i\ *\ p\_i)}. Для примера выше это \texttt{0*0.00\ +\ 1*0.56\ +\ 2*0.44\ =\ 1.44}. Именно поэтому \texttt{score} может быть дробным, даже если уровни дискретные. Дробное значение полезно: оно различает «почти сегодня» и «где-то между этой неделей и сегодня».
+
+Легенда связывает индексы с вашими исходными описаниями. Вероятности возвращаются строковыми ключами \texttt{"0"}, \texttt{"1"}, \texttt{"2"} --- так их удобно сериализовать в JSON.
+
+\section{Ключи вариантов и описания}
+
+Ключи \texttt{choice} --- часть публичного контракта вашего приложения. Хороший ключ короткий, стабильный и не меняет смысл при рефакторинге. Хорошее описание объясняет границы категории.
+
+Плохой вариант:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}a\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}first\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}b\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}second\PYGZdq{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Лучше:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Charges, invoices, refunds and payment problems\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Exchanges, wrong items and damaged goods\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}technical\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}App errors, integrations and account access\PYGZdq{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Модель видит текст \texttt{name:\ description} (или просто \texttt{name}, если описание \texttt{null}). Поэтому описание --- это место, где вы закладываете критерий решения. Если две категории пересекаются, распределение вероятностей тоже будет размытым. Это не ошибка модели; это неоднозначность в схеме.
+
+Для \texttt{noul} описания особенно полезны, когда «да» и «нет» не очевидны. Например, «нужна ли эскалация» можно трактовать по-разному. Критерии \texttt{true/false} дают модели общий контекст, а вам --- документацию решения.
+
+Для \texttt{score} порядок критериев важен. Не переставляйте уровни местами между версиями схемы: индекс \texttt{2} должен всегда означать один и тот же уровень. Если шкалу нужно изменить, меняйте и имя вопроса или версию контракта в вашем коде.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не кодируйте смысл в позицию \texttt{choice}-варианта так, как будто модель обязана её помнить. Ключи важнее позиции. Для \texttt{score} позиция --- это и есть смысл шкалы, а для \texttt{choice} позиция --- лишь порядок в списке вариантов. \section{Несколько вопросов в одном запросе}
+\end{kevcallout}
+
+\texttt{questions} --- словарь, поэтому в одном запросе можно задать несколько вопросов к одному \texttt{state}. Это основной рабочий паттерн Kev: один контекст, несколько решений.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Shoes arrived two weeks late and in the wrong size. Also I see two charges on my card. What are you going to do about this?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}department\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team should handle this?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Exchanges, refunds, wrong or damaged items\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Delivery status, delays, lost packages\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Charges, invoices, payment problems\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}return\PYGZus{}reason\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}If the customer wants to return something, why?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}wrong\PYGZus{}size\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}The item doesn\PYGZsq{}t fit\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}wrong\PYGZus{}item\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}A different product was delivered\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}damaged\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}The item arrived broken or faulty\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}changed\PYGZus{}mind\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}The item is fine, the customer no longer wants it\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}other\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}A return reason that fits none of the above\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}tone\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}What is the customer\PYGZsq{}s tone?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}calm\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}frustrated\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}angry\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ будет содержать те же ключи: \texttt{department}, \texttt{return\_reason}, \texttt{tone}.
+
+Важное свойство: вопросы изолированы друг от друга. Kev строит запрос так, что каждый вопрос видит \texttt{state} и свою инструкцию/варианты, но не видит ответы или варианты соседних вопросов. Тест \texttt{test\_packed\_equals\_separate} в \texttt{tests/test\_api.py} фиксирует это поведение: вероятности для вопроса \texttt{b} должны совпасть с точностью до \texttt{0.011}, независимо от того, отправлен ли он вместе с вопросом \texttt{a} или отдельно.
+
+Это практическая гарантия. Она позволяет добавлять новые вопросы в запрос без скрытой регрессии старых ответов. Но гарантия относится к вопросам, а не к вариантам внутри одного вопроса. Внутри одного \texttt{choice}/\texttt{score} варианты конкурируют друг с другом --- так и должно быть.
+
+\section{Формат ответа}
+
+Успешный ответ \texttt{/v1/systemone} содержит четыре поля верхнего уровня:
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Поле & Тип & Смысл \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{model} & строка & имя модели из ответа сервера \\
+\texttt{answers} & объект & ответы по ключам вопросов \\
+\texttt{usage} & объект & \texttt{input\_tokens}, \texttt{output\_tokens} \\
+\texttt{latency\_ms} & число & задержка на сервере в миллисекундах \\
+\end{longtable}
+
+Пример полной формы:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}answers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.21}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.25}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.47}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}technical\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.28}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}refund\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.63}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}urgency\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{1.44}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}legend\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Routine\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Soon\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Immediate\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.00}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.56}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.44}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.78}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}usage\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}input\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{101}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}output\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{161}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}latency\PYGZus{}ms\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{495}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это не реальный замер, а показательный пример формы. Реальные задержки и распределения зависят от модели, оборудования, длины \texttt{state} и числа вопросов.
+
+\subsection*{Поле \texttt{answers}}
+
+Ключи в \texttt{answers} совпадают с ключами в \texttt{questions}. Для каждого типа форма фиксированная:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+noul   \PYGZhy{}\PYGZgt{} \PYGZob{}type, noul\PYGZcb{}
+choice \PYGZhy{}\PYGZgt{} \PYGZob{}type, choice, confidence, probabilities\PYGZcb{}
+score  \PYGZhy{}\PYGZgt{} \PYGZob{}type, score, legend, probabilities, confidence\PYGZcb{}
+\end{Verbatim}
+\end{kevcodebox}
+
+У \texttt{choice} поле \texttt{choice} --- это ключ с максимальной вероятностью. У \texttt{score} поле \texttt{score} --- ожидаемый уровень. У \texttt{noul} отдельного поля \texttt{confidence} нет: сама величина \texttt{noul} уже является вероятностью положительного ответа.
+
+\subsection*{Поле \texttt{usage}}
+
+\texttt{usage.input\_tokens} --- число входных токенов. \texttt{usage.output\_tokens} --- число токенов в сериализованном JSON-ответе. Это важная оговорка из \texttt{kev/api.py}: \texttt{output\_tokens} здесь не означает «сгенерированные токены», потому что модель ничего не генерирует. Поле нужно для учёта и совместимости с привычной формой ответа, а не для оценки длины текстового вывода.
+
+\subsection*{Заголовок \texttt{x-typesafe-request-id}}
+
+Каждый ответ сервера содержит заголовок \texttt{x-typesafe-request-id}. Его удобно логировать вместе с входным запросом и решением вашего приложения. Когда вы будете разбирать инцидент, этот идентификатор свяжет HTTP-ответ, серверный лог и запись в вашей системе.
+
+\section{Как интерпретировать \texttt{confidence}}
+
+\texttt{confidence} --- самая часто неправильно понятая часть ответа. Для \texttt{choice} она вычисляется так:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+confidence = (p\PYGZus{}max \PYGZhy{} 1/K) / (1 \PYGZhy{} 1/K)
+\end{Verbatim}
+\end{kevcodebox}
+
+где \texttt{K} --- число вариантов, \texttt{p\_max} --- максимальная вероятность. При одном варианте confidence равна 1.0. При равномерном распределении она равна 0.0.
+
+Для \texttt{score} формула другая:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+confidence = 1 \PYGZhy{} E|level \PYGZhy{} mode| / (L \PYGZhy{} 1)
+\end{Verbatim}
+\end{kevcodebox}
+
+где \texttt{mode} --- наиболее вероятный уровень, \texttt{L} --- число уровней. Это аппроксимация «расстояния от модального уровня», а не каноническая вероятность правильности.
+
+Обе формулы описывают форму распределения: насколько ответ сосредоточен. Они не отвечают на вопрос «как часто модель права, когда говорит 0.9?». На этот вопрос отвечает калибровка, о которой подробно говорится в главе 4.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Вопрос
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что смотреть
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Какой вариант выбран? & \texttt{choice} / \texttt{noul} / \texttt{score} \\
+Насколько модель колебалась между вариантами? & \texttt{confidence} и \texttt{probabilities} \\
+Можно ли доверять числу как вероятности? & калибровка на ваших данных \\
+Стоит ли автоматизировать это решение? & порог по вероятности/риску после оценки ошибок \\
+\end{longtable}
+
+\begin{kevcallout}{Ловушка}{trap}
+Высокий \texttt{confidence} на незнакомых данных не означает высокую точность. Confidence полезен как сигнал неопределённости внутри распределения, но порог автоматизации нужно выбирать по валидации, а не по эстетике числа.
+\end{kevcallout}
+
+\section{Ошибки, ограничения и аутентификация}
+
+Сервер Kev использует FastAPI и Pydantic, поэтому ошибки формы запроса обычно возвращают HTTP 422. Типичные случаи из \texttt{tests/test\_api.py}:
+
+\begin{itemize}
+\tightlist
+\item
+  пустой \texttt{questions};
+\item
+  неизвестный \texttt{type};
+\item
+  \texttt{score} с пустым \texttt{criteria};
+\item
+  \texttt{choice} с 256 вариантами;
+\item
+  отсутствие обязательного \texttt{state} или некорректная структура.
+\end{itemize}
+
+Пример невалидного запроса: \texttt{score} без уровней.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}x\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}m\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}q\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}i\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[]}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Такой запрос должен вернуть 422. Это хорошо: ошибка обнаруживается до запуска модели.
+
+Есть и эксплуатационные ограничения, которые важно знать заранее.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Ограничение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значение / поведение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Источник
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Вариантов в \texttt{choice}/уровней в \texttt{score} & 1..255 & \texttt{kev/api.py}, \texttt{MAX\_OPTIONS} \\
+Длина \texttt{state} при serving & до 8192 токенов & \texttt{kev/model.py}, \texttt{SERVE\_MAX\_STATE} \\
+Длина одной ветки вопроса & до 8192 токенов & \texttt{kev/model.py}, \texttt{SERVE\_MAX\_BRANCH} \\
+Предел packed-прохода & 16 384 токена & \texttt{kev/model.py}, \texttt{SERVE\_MAX\_PACKED} \\
+\texttt{n\_perm} в \texttt{/v1/systemone/permute} & 1..64 & \texttt{kev/serve.py} \\
+Auth & bearer token, если задан \texttt{KEV\_API\_KEY} & \texttt{kev/serve.py} \\
+\end{longtable}
+
+Ограничения по токенам --- это ограничения текущего сервера, а не абстрактного протокола. Если запрос слишком большой, поведение нужно проверять на своей версии Kev: часть ошибок проявится как ошибка кодирования/контекста, а не как аккуратная бизнес-валидация.
+
+Аутентификация простая: если сервер запущен с \texttt{KEV\_API\_KEY}, запросы к \texttt{/v1/*} должны нести заголовок \texttt{Authorization:\ Bearer\ \textless{}key\textgreater{}}. Без ключа локальный сервер по умолчанию открыт. Это удобно для разработки, но для любого общего окружения ключ нужен.
+
+\section{Маршруты сервера}
+
+Основной маршрут --- \texttt{POST\ /v1/systemone}. Но Kev предоставляет ещё несколько полезных endpoint-ов.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Метод и путь
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{POST\ /v1/systemone} & обычный расчёт ответов \\
+\texttt{POST\ /v1/systemone/permute} & прогнать один \texttt{choice}-вопрос с разными порядками вариантов \\
+\texttt{POST\ /v1/systemone/separate} & прогнать каждый вопрос отдельным проходом \\
+\texttt{GET\ /v1/models} & информация о модели и текущих ограничениях \\
+\end{longtable}
+
+\texttt{/permute} полезен для диагностики чувствительности к порядку опций. Запрос выглядит так:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}request\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}The ticket is about a double charge.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team should handle this?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{          }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}
+\PYG{+w}{          }\PYG{n+nt}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}
+\PYG{+w}{          }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}
+\PYG{+w}{        }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}question\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}n\PYGZus{}perm\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{6}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Сервер вернёт \texttt{runs} с перестановками и \texttt{argmax\_stable} --- совпал ли выбранный вариант во всех прогонах. Это диагностический инструмент, а не продакшен-API. Для больших \texttt{choice} число возможных перестановок факториальное, поэтому \texttt{n\_perm} ограничен 64.
+
+\texttt{/separate} нужен в основном для отладки. В нормальном режиме вопросы и так изолированы, но endpoint позволяет проверить это на вашем конкретном запросе.
+
+\section{Перестановки, изоляция и \texttt{n\_perm}}
+
+Отдельно стоит проговорить разницу между двумя похожими идеями.
+
+\textbf{Изоляция вопросов} означает, что вопрос B не видит вопрос A. Это свойство контракта и реализации Kev. Его проверяет \texttt{test\_packed\_equals\_separate}.
+
+\textbf{Инвариантность к перестановке вариантов} --- более сильное свойство. Оно означало бы, что вероятность варианта \texttt{billing} не зависит от того, стоит он первым или третьим. Kev не обещает полной инвариантности к порядку. Поэтому для диагностики есть \texttt{/v1/systemone/permute}: он прогоняет один \texttt{choice}-вопрос с несколькими порядками вариантов и возвращает \texttt{argmax\_stable}. Параметр \texttt{n\_perm} ограничен диапазоном 1..64, потому что каждая перестановка --- отдельный проход. Подробности endpoint-а --- в главе 17.
+
+Практическое следствие: если решение дорогое, проверьте критичный \texttt{choice} на нескольких перестановках. Смена argmax --- сигнал, что формулировка вариантов или контекст недостаточно устойчивы.
+
+\section{Версионирование и совместимость}
+
+В API есть поле \texttt{model}. В ответе сервер тоже возвращает \texttt{model}. Для локального Kev по умолчанию используется \texttt{kev-latest}, а \texttt{/v1/models} сообщает, какой чекпоинт реально загружен.
+
+Это удобная точка для версионирования на уровне продукта:
+
+\begin{itemize}
+\tightlist
+\item
+  фиксируйте имя модели в логах;
+\item
+  сохраняйте \texttt{head.pt}/checkpoint идентификатор рядом с результатами;
+\item
+  при смене модели прогоняйте тот же набор тестовых запросов;
+\item
+  не сравнивайте «до/после» без фиксации версии данных, схемы вопросов и чекпоинта.
+\end{itemize}
+
+Совместимость с TypeSafe SDK --- практическая цель Kev. Тест \texttt{test\_sdk\_client} и \texttt{test\_sdk\_async\_client} проверяют, что официальный клиент может отправить запрос и разобрать ответ. Поэтому при расширении сервера опасно ломать форму ответа, имена полей или смысл \texttt{confidence/probabilities}.
+
+Если вам нужно расширить контракт для собственного приложения, делайте это снаружи API: храните свои метаданные рядом с запросом, а не внутри неподдерживаемых полей вопроса. Так вы сохраните совместимость с существующими клиентами.
+
+\section{Минимальный рабочий запрос на Python}
+
+В репозитории есть минимальный пример с TypeSafe SDK: \texttt{book/code/python/first\_request.py}. Он делает ровно то, что описано в этой главе: создаёт клиента, передаёт \texttt{state} и три вопроса разных типов, затем читает поля ответа.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typesafe\PYGZus{}sdk}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Choice}\PYG{p}{,} \PYG{n}{Noul}\PYG{p}{,} \PYG{n}{Score}\PYG{p}{,} \PYG{n}{TypeSafeClient}
+
+\PYG{n}{client} \PYG{o}{=} \PYG{n}{TypeSafeClient}\PYG{p}{(}
+    \PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+\PYG{p}{)}
+
+\PYG{n}{response} \PYG{o}{=} \PYG{n}{client}\PYG{o}{.}\PYG{n}{system\PYGZus{}one}\PYG{p}{(}
+    \PYG{n}{state}\PYG{o}{=}\PYG{p}{(}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Shoes arrived two weeks late and in the wrong size. }\PYG{l+s+s2}{\PYGZdq{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I also see two charges on my card.}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{p}{)}\PYG{p}{,}
+    \PYG{n}{questions}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Choice}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Which team should handle this message?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Charges, invoices, refunds and payment problems}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{returns}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Exchanges, wrong items and damaged goods}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{technical}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{App errors, integrations and account access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Noul}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is the customer explicitly asking for a refund?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Score}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{How urgently should a human respond?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Routine}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Soon}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Immediate}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{p}{)}
+
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{probabilities}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{nouls}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{noul}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{scores}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{score}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Этот код полезен как «контрольный дымовой тест». Если сервер поднят, SDK установлен, а схема запроса корректна, вы получите структурированный ответ без парсинга текста.
+
+\section{Что проверять перед продакшеном}
+
+Контракт делает интеграцию простой, но не снимает ответственность за дизайн вопроса. Перед использованием схемы в продукте проверьте четыре вещи.
+
+Сначала --- полноту вариантов. Если реальный ответ «ничего из этого», добавьте явный вариант \texttt{other}/\texttt{none} и опишите его. Иначе модель будет выбирать из неверного списка.
+
+Затем --- стабильность ключей. Ключи попадают в код, аналитику, логи и обучающие данные. Переименование ключа --- это миграция схемы.
+
+Потом --- границы критериев. Два размытых описания почти гарантируют размытое распределение. Это особенно заметно в \texttt{choice} с близкими категориями.
+
+И наконец --- пороги решения. Не берите \texttt{0.9} только потому, что число выглядит уверенно. Сначала измерьте ошибки на своих данных. В главе 4 мы разберём, как читать вероятность, калибровку и ошибку выбора порога.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите пример из \texttt{book/code/python/first\_request.py} и добавьте четвёртый вопрос \texttt{needs\_human} типа \texttt{noul} с явными критериями \texttt{true} и \texttt{false}. Когда критерии помогают больше, чем одна инструкция?
+\item
+  Сформулируйте один и тот же маршрут как \texttt{choice} из трёх вариантов и как три отдельных \texttt{noul}-вопроса. Какие trade-off вы получаете в коде и в интерпретации вероятностей?
+\item
+  Перепишите \texttt{state} из строки в объект с полями \texttt{subject}, \texttt{body}, \texttt{customer\_plan}. Проверьте по правилам \texttt{render()}, какой текст увидит модель.
+\item
+  Спроектируйте \texttt{score}-вопрос для оценки риска. Подберите 4 уровня так, чтобы соседние уровни нельзя было спутать. Почему порядок уровней здесь критичен?
+\item
+  Напишите запрос к \texttt{/v1/systemone/permute} для вопроса с четырьмя вариантами. Какой результат в \texttt{argmax\_stable} вы сочтёте достаточным, чтобы автоматизировать решение?
+\item
+  Найдите в своём продукте решение, где список вариантов неполный. Добавьте \texttt{other} и опишите, какой логике должен следовать ваш код, когда модель выбирает этот вариант.
+\item
+  Сравните \texttt{confidence} и \texttt{probabilities} на одном \texttt{choice}-вопросе с двумя и с пятью вариантами. Почему одинаковый \texttt{p\_max} не означает одинаковую уверенность?
+\end{enumerate}

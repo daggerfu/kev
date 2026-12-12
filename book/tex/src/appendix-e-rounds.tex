@@ -1,0 +1,300 @@
+В репозитории есть прошлое, которое нельзя переписать. Оно лежит в \texttt{PLAN.md}, в \texttt{experiments/rounds/r\textless{}N\textgreater{}.json} и в отчётах \texttt{runs/}. Исследовательский раунд --- это не постфактум-объяснение, а зарегистрированный до результата контракт: что обучаем, с чем сравниваем, на каких строках, по какому правилу и что считается успехом. Если вы читаете чужой раунд, вы должны уметь восстановить его решение, не спрашивая автора.
+
+Это приложение --- карта такого чтения. Оно опирается на \texttt{kev/rounds.py}, \texttt{kev/autoresearch.py}, \texttt{docs/autoresearch.md}, \texttt{tests/test\_rounds.py} и на сам \texttt{PLAN.md}. Числа и критерии ниже --- из раунда 19, живого раунда на main; прошлые раунды устроены так же, но их evidence лежит на архивном теге.
+
+\section{Зачем регистрировать до обучения}
+
+Причина не в бюрократии. Если правило записано после результата, почти всегда можно найти метрику, на которой кандидат лучше. Достаточно перебрать accuracy, Brier, ECE, coverage, AURC --- и один из них «значимо» сдвинется. Регистрация убирает эту свободу: commit time спеки и есть время решения, а не время, когда стало известно, что выиграло.
+
+В Kev это закреплено дважды. \texttt{PLAN.md} содержит секцию раунда с датой регистрации. \texttt{experiments/rounds/r\textless{}N\textgreater{}.json} содержит то же правило в машиночитаемом виде. \texttt{kev.rounds\ validate} проверяет, что spec хорошо сформирован, планы валидны, родительские reads существуют, а бюджет не меньше admission bound. \texttt{launch}/\texttt{watch} отказываются работать с записью, у которой есть \texttt{archive}.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }validate\PYG{+w}{ }experiments/rounds/r19.json
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }readout\PYG{+w}{  }experiments/rounds/r19.json
+\end{Verbatim}
+\end{kevcodebox}
+
+\begin{kevcallout}{Ловушка}{trap}
+Раунд без \texttt{archive}, у которого не хватает строк или планов, --- это не «частичный архив», а сломанный spec: \texttt{validate} перечислит missing в \texttt{problems}, и launch не пройдёт. Для записей прошлого есть отдельное поле \texttt{archive}; оно превращает отсутствие файлов в \texttt{archived}, а не в ошибку.
+\end{kevcallout}
+
+\section{Анатомия spec}
+
+Spec --- JSON-объект. Верхний уровень описывает раунд, ниже --- studies, reads, parents, arms, rule, confirm.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Ключ
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что задаёт
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{round}, \texttt{registered} & Номер и место регистрации (текстовая ссылка на PLAN.md). \\
+\texttt{archive} & Git-тег с evidence прошлого раунда; у нового раунда отсутствует. \\
+\texttt{gpu}, \texttt{app} & GPU и \texttt{KEV\_APP\_NAME} для запусков. \\
+\texttt{studies} & По одному \texttt{modal\_app.py::study}: plan, suite, transfer, gpu, timeout, budget. \\
+\texttt{reads} & Тег → suite и flags, либо \texttt{entrypoint:\ "locked\_test"} + decision suite. \\
+\texttt{read\_timeout}, \texttt{locked\_args} & Переопределения таймаутов и аргументов locked-read для размера. \\
+\texttt{parents} & Имя → trial, checkpoint (если его нет на volume), reads (где лежат строки). \\
+\texttt{arms} & Имя \texttt{\textless{}size\textgreater{}-\textless{}label\textgreater{}} → trial, parent, reads?, \texttt{select:\ false} для атрибуции. \\
+\texttt{arm\_reads} & Шаблон каталога reads плеча. \\
+\texttt{drop\_ids} & Записи, выпадающие с обеих сторон сравнения. \\
+\texttt{rule} & Панели, unknowable, критерии, rank. \\
+\texttt{confirm} & Стадии подтверждения с собственными reads и критериями. \\
+\end{longtable}
+
+Команда плеча --- это \textbf{config-only delta trial}: меняется один фактор относительно родителя, данные и бюджет по возможности те же. В раунде 19 три плеча: \texttt{27b-lr2e6}, \texttt{27b-lr5e6} и \texttt{27b-olddata}. Первые два отличаются LR, третий --- атрибуционный: те же настройки, что у \texttt{27b-lr5e6}, но на старом наборе данных. Он сообщается, но \texttt{select:\ false}, поэтому никогда не станет кандидатом.
+
+Вот сокращённый фрагмент \texttt{r19.json} (значения настоящие, структура упрощена):
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}round\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{19}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}registered\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}PLAN.md \PYGZgt{} Round 19 ... (before any training or read)\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}gpu\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}H200\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}studies\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}r19\PYGZhy{}27b\PYGZhy{}lr5e6\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}plan\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}experiments/round19/lr5e6.json\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}suite\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}evals/sft\PYGZhy{}v1\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}transfer\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}evals/v4/transfer\PYGZhy{}v4\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}gpu\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}H200:8\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}timeout\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{28800}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}budget\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{988}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}reads\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}breadth\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}suite\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}evals/breadth\PYGZhy{}v1\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}hard\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}suite\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}evals/hard\PYGZhy{}v1\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}locked\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}entrypoint\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}locked\PYGZus{}test\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}decision\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}evals/v7/decision\PYGZhy{}v7\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}parents\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}27b\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}trial\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}runs/r6\PYGZhy{}27b\PYGZhy{}v2/01\PYGZhy{}trial\PYGZhy{}1\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}checkpoint\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}jaredpalmer/kev\PYGZhy{}27b@01b81998...\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}reads\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}breadth\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}runs/breadth\PYGZhy{}v1\PYGZhy{}kev\PYGZhy{}27b\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}hard\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}runs/hv1\PYGZhy{}27b\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}arms\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}27b\PYGZhy{}lr5e6\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}trial\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}runs/r19\PYGZhy{}27b\PYGZhy{}lr5e6/00\PYGZhy{}trial\PYGZhy{}0\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}parent\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}27b\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}27b\PYGZhy{}olddata\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}trial\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}runs/r19\PYGZhy{}27b\PYGZhy{}olddata/00\PYGZhy{}trial\PYGZhy{}0\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}parent\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}27b\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}select\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{false}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}rule\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}panels\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}\PYGZcb{},}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}\PYGZcb{},}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}rank\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[]\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}confirm\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}tests\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}\PYGZcb{},}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}locked\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}\PYGZcb{}\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Полные панели и критерии --- в самом файле; они длиннее, чем полезно печатать здесь.
+
+\section{Панели, критерии и rank}
+
+Панель --- это набор reads и метрик, по которым считается сравнение. В раунде 19:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Панель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Reads
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Метрики
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{breadth} & \texttt{breadth} & acc, ece \\
+\texttt{kev} & \texttt{transfer}, \texttt{hard}, \texttt{devtools}, \texttt{docs} & acc, ece \\
+\texttt{short} & \texttt{transfer}, \texttt{r3test} & acc, brier, confident\_error\_rate \\
+\texttt{scienthoon} & \texttt{scienthoon} & acc \\
+\texttt{wanli2} & \texttt{wanli2} & acc \\
+\texttt{pooled\_external} & \texttt{semif}, \texttt{scienthoon}, \texttt{wanli2}, \texttt{typesafe} & acc \\
+\end{longtable}
+
+Критерий --- это \texttt{left\ op\ right}, где \texttt{left} --- путь вида \texttt{panel.metric.candidate\textbar{}parent\textbar{}delta\textbar{}lower\textbar{}upper}, а \texttt{right} --- число или другой путь с необязательным \texttt{plus}. Примеры из раунда 19:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}1\PYGZus{}breadth\PYGZus{}lower\PYGZus{}above\PYGZus{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}left\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}breadth.acc.lower\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}op\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}\PYGZgt{}\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}right\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}1\PYGZus{}kev\PYGZus{}lower\PYGZus{}at\PYGZus{}least\PYGZus{}minus\PYGZus{}1pp\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}left\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev.acc.lower\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}op\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}\PYGZgt{}=\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}right\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{\PYGZhy{}0.01}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}2\PYGZus{}unknowable\PYGZus{}at\PYGZus{}most\PYGZus{}0.05\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}left\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}unknowable.candidate\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}op\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}\PYGZlt{}=\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}right\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.05}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}3\PYGZus{}breadth\PYGZus{}ece\PYGZus{}at\PYGZus{}most\PYGZus{}parent\PYGZus{}plus\PYGZus{}0.01\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}left\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}breadth.ece.candidate\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}op\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}\PYGZlt{}=\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}right\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}breadth.ece.parent\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}plus\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.01}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{lower} и \texttt{upper} --- границы 95 \% интервала парной дельты. Критерии формулируются на границах, а не на среднем: «lower \textgreater{} 0» значит «улучшение доказано», «lower ≥ −1 п.п.» --- «ухудшение не больше одного пункта с учётом шума».
+
+\texttt{rank} задаёт, как выбрать лучшего среди прошедших. В раунде 19:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nt}{\PYGZdq{}rank\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[\PYGZob{}}\PYG{n+nt}{\PYGZdq{}by\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}breadth.acc.delta\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev.acc.delta\PYGZdq{}}\PYG{p}{],}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}order\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}desc\PYGZdq{}}\PYG{p}{\PYGZcb{}]}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это значит: суммировать дельты по breadth и Kev-панели и отсортировать по убыванию. \texttt{kev.rounds.rank} берёт только \texttt{passed} и только \texttt{select}-плечи; атрибуционные в кандидаты не попадают.
+
+\section{Bootstrap и served-vs-served}
+
+Каждое сравнение --- это \texttt{kev.rounds.paired}: \texttt{paired\_bootstrap} на 2 000 ресемплах, seed 0, \texttt{aggregation="micro"}. Единица ресемплинга --- source-stratified группа \texttt{(source,\ group)}, а не отдельный вопрос: вопросы одного документа и варианты одной записи зависимы.
+
+\texttt{paired\_bootstrap} требует одинаковый набор чистых пар \texttt{(id,\ question)} у кандидата и родителя. Если один чекпоинт отклонил запись из-за контекста, а другой нет, сравнение не «немного неполное», а невозможное: у вас разные популяции. \texttt{drop\_ids} в spec существует для известных дублей (devtools-v1); всё остальное должно совпадать.
+
+\textbf{Served-vs-served} --- второе правило. Каждая сторона служится на температуре, подобранной на своих development-строках. В \texttt{kev.rounds.temperature} это \texttt{served(rows,\ {[}{]}){[}0{]}}. Для SFT-плеч раунда 19 T подбирается на \texttt{sft-v1} development, для Kev-27B остаётся shipped 1.38. Если кандидат измерен на T=1.0, а родитель на 1.38, дельта Brier бессмысленна.
+
+\texttt{unknowable} --- отдельная панель: записи transfer-v9, на которые нет ответа, не подмешиваются в accuracy. \texttt{unknowable\_report} считает долю уверенных ответов на них; в раунде 19 guard --- \texttt{≤\ 0.05}.
+
+\section{Read-out и confirmation}
+
+\texttt{readout} применяет \texttt{rule} ко всем плечам, у которых есть development-строки. Результат --- \texttt{runs/r\textless{}N\textgreater{}-readout/round\textless{}N\textgreater{}.json}:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}round\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{19}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}registered\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}...\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}arms\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}27b\PYGZhy{}lr5e6\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}passed\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{true}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{err}{.}\PYG{err}{.}\PYG{err}{.}\PYG{p}{\PYGZcb{},}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}panels\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{err}{.}\PYG{err}{.}\PYG{err}{.}\PYG{p}{\PYGZcb{}\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}27b\PYGZhy{}olddata\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}passed\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{err}{.}\PYG{err}{.}\PYG{err}{.}\PYG{p}{\PYGZcb{}\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}ranking\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}27b\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}27b\PYGZhy{}lr5e6\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}27b\PYGZhy{}lr2e6\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}candidates\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}27b\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}27b\PYGZhy{}lr5e6\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{passed} принимает три значения: \texttt{true}, \texttt{false} и \texttt{null} (reported, не выбирается). \texttt{table(report)} печатает по строке на плечо: интервалы, unknowable, вердикт, что именно провалилось.
+
+\texttt{confirm\ -\/-stage\ \textless{}s\textgreater{}\ -\/-arm\ \textless{}a\textgreater{}} не пересчитывает rule. Он берёт \texttt{confirm{[}s{]}}, читает указанные панели и пишет \texttt{runs/r\textless{}N\textgreater{}-verdict/\textless{}size\textgreater{}-\textless{}s\textgreater{}.json}. В раунде 19 стадии --- \texttt{tests} и \texttt{locked}. Test-стадия: breadth-v1 test lower \textgreater{} 0 и pooled test lower ≥ −1 п.п. Locked: transfer-v4 accuracy ≥ 0.886 (0.896 − 1 п.п.) и served Brier ≤ 0.165.
+
+Ключевое свойство: \textbf{read-out не читает test, а confirm не меняет read-out}. Артефакты разделены, поэтому потом можно восстановить, на каких строках принималось решение и не подсматривали ли в test.
+
+\section{Архивные раунды}
+
+Раунды 5--18 не лежат на main целиком. Их планы, reads и большая часть отчётов --- на git-теге \texttt{research-archive-2026-09-24}. В spec у них есть \texttt{"archive":\ "research-archive-2026-09-24"}. \texttt{validate} в этом случае перечисляет отсутствующее в \texttt{archived}, а не в \texttt{problems}; \texttt{launch}/\texttt{watch}/\texttt{launch-reads} отказываются перезапускать запись.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} посмотреть, что из раунда 18 есть в этом checkout}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }validate\PYG{+w}{ }experiments/rounds/r18.json
+
+\PYG{c+c1}{\PYGZsh{} worktree архива, если нужны строки}
+git\PYG{+w}{ }worktree\PYG{+w}{ }add\PYG{+w}{ }/tmp/kev\PYGZhy{}archive\PYG{+w}{ }research\PYGZhy{}archive\PYGZhy{}2026\PYGZhy{}09\PYGZhy{}24
+
+\PYG{c+c1}{\PYGZsh{} тесты раундов против архива}
+\PYG{n+nv}{KEV\PYGZus{}ROUNDS\PYGZus{}ROOT}\PYG{o}{=}/tmp/kev\PYGZhy{}archive\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }pytest\PYG{+w}{ }tests/test\PYGZus{}rounds.py\PYG{+w}{ }\PYGZhy{}q
+\end{Verbatim}
+\end{kevcodebox}
+
+Без \texttt{KEV\_ROUNDS\_ROOT} \texttt{tests/test\_rounds.py} прогоняет только то, что есть на main: read-out раунда 5 и locked verdict раунда 15. Остальные кейсы пропускаются. Это не регрессия, а отсутствие архивных строк.
+
+\begin{kevcallout}{Практика}{practice}
+Если вы хотите воспроизвести число из старого раунда, не пересчитывайте его вручную. Возьмите spec, укажите \texttt{KEV\_ROUNDS\_ROOT} на worktree архива и запустите \texttt{readout}. Тогда вы получите тот же JSON, что и автор, а не новую интерпретацию.
+\end{kevcallout}
+
+\section{Как читать PLAN.md}
+
+\texttt{PLAN.md} --- не блог, а статус-борд. В нём есть:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Where we stand} --- текущее состояние и что считается релизом.
+\item
+  \textbf{What we have learned} --- findings 1--13 с evidence. Отрицательные результаты записаны так же подробно, как положительные.
+\item
+  \textbf{Standing rules} --- регистрация, test-once, paired bootstrap, served-vs-served, один кандидат на размер, запрет Jev в обучении.
+\item
+  \textbf{Round 19} --- единственный живой зарегистрированный раунд на main.
+\item
+  \textbf{Next} --- цели и открытые вопросы, которые ещё не стали spec.
+\item
+  \textbf{Record} --- по строке на раунд со ссылкой на verdict.
+\end{enumerate}
+
+Читать стоит с конца: \texttt{Record} даёт карту, \texttt{What\ we\ have\ learned} --- что уже проверено, \texttt{Round\ 19} --- что происходит сейчас. Числа в \texttt{Next} --- это планы, а не результаты; не цитируйте их как доказанные.
+
+Отрицательный результат в \texttt{PLAN.md} --- такой же артефакт, как положительный: что пробовали, какой был критерий, почему не прошло и при какой новой гипотезе стоит вернуться. Если этого нет, следующий читатель повторит тот же запуск и потратит те же GPU-часы.
+
+\section{Цикл целиком}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} 1. зарегистрировать: PLAN.md + experiments/rounds/rN.json, закоммитить}
+\PYG{c+c1}{\PYGZsh{} 2. проверить spec и бюджет}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }validate\PYG{+w}{ }experiments/rounds/r19.json
+
+\PYG{c+c1}{\PYGZsh{} 3. запустить studies (после modal deploy)}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }launch\PYG{+w}{ }experiments/rounds/r19.json
+
+\PYG{c+c1}{\PYGZsh{} 4. следить, тянуть, читать по одному разу}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }watch\PYG{+w}{ }experiments/rounds/r19.json
+
+\PYG{c+c1}{\PYGZsh{} 5. read\PYGZhy{}out}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }readout\PYG{+w}{ }experiments/rounds/r19.json
+
+\PYG{c+c1}{\PYGZsh{} 6. подтверждение кандидата, по стадиям}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }confirm\PYG{+w}{ }experiments/rounds/r19.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}stage\PYG{+w}{ }tests\PYG{+w}{ }\PYGZhy{}\PYGZhy{}arm\PYG{+w}{ }27b\PYGZhy{}lr5e6
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.rounds\PYG{+w}{ }confirm\PYG{+w}{ }experiments/rounds/r19.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}stage\PYG{+w}{ }locked\PYG{+w}{ }\PYGZhy{}\PYGZhy{}arm\PYG{+w}{ }27b\PYGZhy{}lr5e6
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{watch} опрашивает запущенные trials, тянет завершённые, запускает reads каждого плеча один раз (intent пишется до запуска, лок на плечо), затем пишет read-out. \texttt{launch-reads} умеет добить только недостающие reads. \texttt{-\/-wait-pid} ставит работу в очередь за другим процессом; \texttt{kev.autoresearch\ session} делает то же под spend cap и никогда не подтверждает.
+
+\section{Мини-чеклист читателя}
+
+Прежде чем поверить выводу раунда, ответьте на шесть вопросов.
+
+\begin{itemize}
+\tightlist
+\item
+  Могу ли я найти checkpoint, на котором считались числа?
+\item
+  Могу ли я найти rows/report и воспроизвести сравнение?
+\item
+  Понимаю ли я, какой split выбирал, а какой читался один раз?
+\item
+  Есть ли парное сравнение с родителем на тех же строках?
+\item
+  Был ли test прочитан один раз и только после прохождения правила?
+\item
+  Следует ли решение из записанного критерия, а не из надежды автора?
+\end{itemize}
+
+Если хотя бы один ответ «нет», перед вами не результат, а черновик. Это не означает, что числа неверны; это означает, что их нельзя цитировать как доказательство.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Откройте \texttt{experiments/rounds/r19.json} и выпишите все критерии, которые используют \texttt{lower}/\texttt{upper}. Сколько из них --- primary, сколько guard, сколько calibration?
+\item
+  Запустите \texttt{validate} на \texttt{r19.json} и на \texttt{r18.json}. Чем отличается вывод \texttt{problems} от \texttt{archived}? Почему launch ведёт себя по-разному?
+\item
+  Возьмите один read-out и пересчитайте \texttt{paired} для accuracy вручную на 5 строках. Совпадает ли направление дельты с JSON?
+\item
+  Прочитайте finding 12 в PLAN.md. Придумайте guard, который на панели из 89 строк не может сработать, и переформулируйте его на пуле.
+\item
+  Найдите в \texttt{r19.json} атрибуционное плечо. Почему оно \texttt{select:\ false} и что оно измеряет?
+\item
+  Сравните \texttt{readout} и \texttt{confirm} в \texttt{kev/rounds.py}. Что каждый читает и что пишет? Почему verdict не входит в read-out?
+\item
+  Поднимите worktree архива и прогоните \texttt{tests/test\_rounds.py} с \texttt{KEV\_ROUNDS\_ROOT}. Какие тесты выполнились, какие skip?
+\end{enumerate}

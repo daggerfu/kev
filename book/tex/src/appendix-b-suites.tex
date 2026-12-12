@@ -1,0 +1,245 @@
+Suite в Kev --- это замороженный набор записей с манифестом. Манифест фиксирует, какие partition-файлы входят в набор, их \texttt{sha256}, количество записей, допустимые источники и ограничения по контексту. Код, который работает с suites: \texttt{kev/suite.py} (загрузка, проверка, зеркала, UTF-8/LF), \texttt{kev/data.py} (источники и политика trainable/eval-only), \texttt{tests/test\_conventions.py} (правила на private mirrors и claims).
+
+Главная операционная идея простая: frozen suite --- это контракт на данные. Если partition изменился, его hash не совпадёт с manifest; если eval-only набор попал в обучение, это ошибка процесса, а не «вариант эксперимента».
+
+\section{Формат suite}
+
+Типичный каталог suite выглядит так:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+evals/\PYGZlt{}version\PYGZgt{}/\PYGZlt{}name\PYGZgt{}/
+  manifest.json
+  train.jsonl          \PYGZsh{} может отсутствовать для eval\PYGZhy{}only suite
+  calibration.jsonl
+  development.jsonl
+  test.jsonl
+\end{Verbatim}
+\end{kevcodebox}
+
+Имена partition фиксированы в \texttt{kev/suite.py}: \texttt{train}, \texttt{calibration}, \texttt{development}, \texttt{test}. Загрузка идёт через \texttt{load\_split(directory,\ split,\ allow\_test=False)}:
+
+\begin{itemize}
+\tightlist
+\item
+  неизвестный split → ошибка;
+\item
+  \texttt{test} без \texttt{allow\_test=True} → ошибка (\texttt{locked\ test\ requires\ explicit\ -\/-allow-test;\ never\ use\ it\ for\ search});
+\item
+  отсутствующий partition может быть скачан из mirror;
+\item
+  после скачивания/чтения проверяются \texttt{sha256} и число записей из manifest.
+\end{itemize}
+
+Контекст кодирования, который manifest записывает в поле \texttt{context}, задаётся в \texttt{kev/suite.py}:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.4000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Значение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Смысл
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{max\_state} & 384 & Лимит state-токенов для training context. \\
+\texttt{max\_branch} & 1024 & Лимит токенов одной вопросной ветки. \\
+\texttt{max\_packed} & 2048 & Лимит packed-записи (state + все ветки). \\
+\texttt{truncate} & false & Переполнение --- ошибка/отбраковка, а не молчаливое усечение. \\
+\texttt{admission\_branch\_headroom} & 64 & Запас при admission, чтобы варианты с дополнительной опцией (\texttt{none}, distractor) тоже укладывались. \\
+\end{longtable}
+
+Для eval-only suite, замороженных «как опубликованы», \texttt{SERVING\_CONTEXT} допускает более длинные поля: state 8192, branch 8192, packed 16384, тоже без truncation.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{allow\_test=True} в API --- это техническая возможность, а не разрешение на подбор. В research-протоколе test читают один раз на выбранного кандидата. Обычная разработка и подбор гиперпараметров идут по \texttt{development}.
+\end{kevcallout}
+
+\section{Partition'ы и их роль}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Partition
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Для чего используется
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Кто его читает
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{train} & Обучение, replay, построение training corpus & \texttt{kev.train}, \texttt{kev.experiment}, builders \\
+\texttt{calibration} & Подбор температуры / калибровочные отчёты & calibration scripts, experiment flows \\
+\texttt{development} & Выбор кандидата, сравнения, регрессии & \texttt{kev.benchmark}, \texttt{kev.rounds}, исследовательские отчёты \\
+\texttt{test} & Одноразовое подтверждение & benchmark/round confirmation с явным \texttt{-\/-allow-test} \\
+\end{longtable}
+
+Не у каждого suite есть все четыре partition'а. Eval-only наборы обычно не содержат \texttt{train}. Private held-out наборы могут публиковать только manifest.
+
+\section{Зеркала и доступ}
+
+\texttt{kev/suite.py} использует два уровня зеркал:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Случай
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где лежат данные
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как получить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Public suite, большой partition не в git & Hugging Face dataset \texttt{jaredpalmer/kev-suites}, ревизия \texttt{SUITES\_REVISION} в \texttt{kev/suite.py} & \texttt{load\_split()} скачает и проверит hash; можно также заранее сделать \texttt{hf\ download}. \\
+Private held-out suite & Dataset из \texttt{manifest{[}"mirror"{]}} (\texttt{jaredpalmer/kev-private-evals} или \texttt{jaredpalmer/kev-private-train}) & Нужен доступ и \texttt{hf\ auth\ login}/\texttt{HF\_TOKEN}; иначе \texttt{PermissionError}. \\
+\end{longtable}
+
+\texttt{SUITES\_REVISION} в текущем коде: \texttt{a88f56db5341397299137cb68775c2ea6e3f68cb}. Для private mirror manifest фиксирует собственную ревизию mirror.
+
+Правило из \texttt{tests/test\_conventions.py}: если manifest объявляет private mirror, partition-файлы не должны быть закоммичены в git. В репозитории могут быть только manifest и мелкие файлы, не раскрывающие held-out/test данные.
+
+\section{Таблица актуальных suite}
+
+Ниже --- suites, которые реально видны в \texttt{evals/} на текущем checkout. Колонки «train/cal/dev/test» отражают наличие partition'ов в manifest. Если partition в manifest не объявлен, в таблице стоит \texttt{—}.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1071}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1071}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1429}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1429}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1429}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1429}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1071}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 14\tabcolsep) * \real{0.1071}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Suite
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Назначение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+train
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+cal
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+dev
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+test
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Trainable/eval-only
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Доступ
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{evals/v7/decision-v7} & Основной release recipe для 0.8B/4B/9B & --- & --- & --- & --- & trainable: agnews, amazon, banking77, boolq, dbpedia14, imdb, mnli, sst5, trec, yelp, legacy\_policy, compositional; eval-only: mmlu, emotion, tweet\_offensive, qnli, paws, sciq, contrastive, legacy\_holdout, composition\_holdout & public manifest; partitions по mirror/public flow \\
+\texttt{evals/v8/decision-v8} & Следующая версия decision suite & --- & --- & --- & --- & trainable: как v7; eval-only: как v7 & public manifest \\
+\texttt{evals/v4/transfer-v4} & OOD transfer: held-out sources + short-state guard & --- & --- & --- & --- & eval-only only: mmlu, emotion, tweet\_offensive, qnli, paws, sciq, contrastive, legacy\_holdout, composition\_holdout & eval-only \\
+\texttt{evals/v9/transfer-v9} & Расширенный OOD transfer: MMLU-Pro, buried states, unknowable & --- & --- & --- & --- & eval-only only: v4 sources + mmlu\_pro, buried, unknowable, unknowable\_control & eval-only \\
+\texttt{evals/round3/decision-r3} & Decision suite с night2/date/unknowable calibration-aware данными & --- & --- & --- & --- & trainable включает public + legacy\_policy/compositional + night2\_dates/unknowable*; eval-only как v7 & public manifest \\
+\texttt{evals/round3/transfer-r3} & Калибровочный/short-state guard transfer & --- & --- & --- & --- & eval-only: mmlu, emotion, tweet\_offensive, qnli, paws, sciq, legacy\_holdout, composition\_holdout, unknowable, unknowable\_control & eval-only \\
+\texttt{evals/smoke-v1} & Минимальный sanity-check suite & --- & --- & --- & --- & manifest без явных trainable/eval-only списков & local smoke \\
+\texttt{evals/hard-v1} & Сложные long-policy/tradeoff/probability/multi-hop/temporal/judge/ambiguous задачи & --- & --- & --- & --- & trainable: hard\_* families; eval-only sources пусто & trainable; train partition не в git, воспроизводится builder'ом \\
+\texttt{evals/devtools-v1} & Coding/devtools задачи: review, commit, aegis, flake tests + eval-only when2call/prompt\_injection & --- & --- & --- & --- & trainable: codereviewer, commitpackft, aegis, flakeflagger; eval-only: when2call, prompt\_injection & mixed \\
+\texttt{evals/documents-v1} & Документные CFPB-задачи & --- & --- & --- & --- & trainable: cfpb & train partition не в git; текст public, но mirror не обязателен \\
+\texttt{evals/documents-v2} & Held-out document test suite & --- & --- & --- & --- & trainable по manifest: cfpb, но набор используется как private held-out test & private mirror \texttt{jaredpalmer/kev-private-evals@a54a79c...} \\
+\texttt{evals/breadth-v1} & Широкий eval-only breadth набор & --- & --- & --- & --- & eval-only: musr, sata\_bench, chessbench, contractnli, hellaswag, clinc150, sgd, bright, bfcl, toolret, apibank, routerbench, humicroedit, cfcolor & private mirror \texttt{jaredpalmer/kev-private-evals@aeaaed0...} \\
+\texttt{evals/sft-v1} & Большой private SFT corpus для Kev-27B & --- & --- & --- & --- & trainable: большой список public + hard + synthetic-v1 + night2 + longstate; eval-only пусто & private mirror \texttt{jaredpalmer/kev-private-train@119c1e7...}; только manifest public \\
+\texttt{evals/external/scienthoon-v1} & Внешний eval-only набор & --- & --- & --- & --- & eval-only: scienthoon & external \\
+\texttt{evals/external/semif-v1} & Внешний eval-only набор & --- & --- & --- & --- & eval-only: semif\_authored, semif\_perturbation & external \\
+\texttt{evals/external/typesafe-v1} & Внешний eval-only набор & --- & --- & --- & --- & eval-only: typesafe & external \\
+\texttt{evals/external/wanli-v1} & Внешний eval-only набор & --- & --- & --- & --- & eval-only: wanli & external \\
+\texttt{evals/external/wanli-v2} & Внешний eval-only набор (v2) & --- & --- & --- & --- & eval-only: wanli & external \\
+\end{longtable}
+
+Пустые колонки partition в таблице --- следствие того, что в текущем checkout manifest доступен, но сами partition-файлы могут быть не материализованы локально или не перечислены как локальные файлы. Это нормальное состояние для больших public и private suites: manifest определяет истину, а \texttt{load\_split()} материализует partition по требованию.
+
+\section{Что нельзя смешивать}
+
+Правила из \texttt{AGENTS.md} и кода важнее удобства:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{breadth-v1}, \texttt{transfer-*}, \texttt{documents-v2}, \texttt{external/*} и JevBench --- eval-only; их нельзя включать в training corpus.
+\item
+  \texttt{hard-v1} и \texttt{documents-v1} --- training data, но их train partitions не лежат в git в обычном виде; для hard-v1 builder воспроизводит данные, documents-v1 --- public CFPB text.
+\item
+  \texttt{sft-v1} --- private training corpus: manifest public, partitions в private mirror.
+\item
+  Любой новый набор --- новая версия каталога. Frozen files не переписываются на месте.
+\end{itemize}
+
+Проверка перед обучением:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} посмотреть manifest и политику}
+sed\PYG{+w}{ }\PYGZhy{}n\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}1,160p\PYGZsq{}}\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7/manifest.json
+
+\PYG{c+c1}{\PYGZsh{} загрузить partition через канонический код (проверит sha256/count)}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}c\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}from kev.suite import load\PYGZus{}split; rows=load\PYGZus{}split(\PYGZsq{}evals/v4/transfer\PYGZhy{}v4\PYGZsq{},\PYGZsq{}development\PYGZsq{}); print(len(rows))\PYGZdq{}}
+
+\PYG{c+c1}{\PYGZsh{} тест читаетcя только явно}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}c\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}from kev.suite import load\PYGZus{}split; rows=load\PYGZus{}split(\PYGZsq{}evals/v4/transfer\PYGZhy{}v4\PYGZsq{},\PYGZsq{}test\PYGZsq{}, allow\PYGZus{}test=True); print(len(rows))\PYGZdq{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Как читать manifest при ревью}
+
+При ревью PR с данными проверяйте не только содержимое JSONL, но и метаданные:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \texttt{version} и путь каталога совпадают с intent изменений.
+\item
+  \texttt{trainable\_sources} не пересекаются с eval-only/held-out.
+\item
+  У suite есть \texttt{selection}/\texttt{objective}/контекстные поля, если это frozen benchmark suite.
+\item
+  Для private mirror partition-файлы не закоммичены.
+\item
+  Для public больших partition'ов после freeze выполнен upload в \texttt{jaredpalmer/kev-suites}, а \texttt{SUITES\_REVISION} обновлён.
+\end{enumerate}
+
+\begin{kevcallout}{Практика}{practice}
+Если вам нужно «просто добавить пару примеров» в существующий frozen suite, почти всегда правильный ответ --- сделать новую версию suite. Перезапись старой версии ломает смысл sha256 и делает старые отчёты несопоставимыми.
+\end{kevcallout}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Откройте \texttt{evals/v9/transfer-v9/manifest.json} и выпишите, чем его eval-only sources отличаются от \texttt{v4/transfer-v4}.
+\item
+  Найдите в \texttt{kev/suite.py} проверку \texttt{allow\_test}. Объясните, почему она находится в loader, а не только в CLI.
+\item
+  Для \texttt{documents-v2} и \texttt{sft-v1} проверьте, какие mirror'ы объявлены и почему partition-файлы не должны лежать в git.
+\item
+  Сравните training context (\texttt{CONTEXT}) и serving context (\texttt{SERVING\_CONTEXT}). Какой риск появился бы, если бы admission делался по serving context?
+\item
+  Возьмите любой eval-only suite и попробуйте мысленно спроектировать эксперимент, который случайно использует его в train. Какой код должен это поймать?
+\end{enumerate}

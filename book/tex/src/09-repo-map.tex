@@ -1,0 +1,252 @@
+Вот одна строка из файла, на котором дообучают Kev:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}subject\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Charged twice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}body\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}I see two charges for order \PYGZsh{}4411.\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}team\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{                        }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Payments\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Delivery\PYGZdq{}}\PYG{p}{\PYGZcb{},}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}label\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{\PYGZcb{}\PYGZcb{}\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Модель не увидит ни \texttt{subject}, ни \texttt{label}, ни фигурные скобки в том виде, в каком они здесь написаны. Сначала запись превратится в плоский текст с делимитерами, затем в список целых чисел, затем в тензоры, затем в скрытые состояния и, наконец, в распределение вероятностей. Обратный путь тоже нетривиален: вероятности нужно разложить по именам вариантов, посчитать \texttt{confidence} и собрать JSON, который ждёт клиент.
+
+У этого конвейера восемь шагов и шесть владельцев. Почти все ошибки интеграции --- не «модель плохо обучена», а рассинхронизация на стыке: обучение отрендерило текст одним способом, serving другим; чекпоинт прочитал \texttt{head.pt} не через \texttt{kev.checkpoint}; порог сравнивается с вероятностью, посчитанной не по тем ключам. Поэтому карта репозитория --- не формальность, а способ отладки. Если вы знаете, какой модуль отвечает за шаг, вы знаете, где смотреть.
+
+\section{Один запрос, восемь шагов}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{assets/kev-pipeline.png}
+\caption{Общий путь данных в Kev: record → encode/mask → backbone → pointer head → вероятности и ответ.}
+\end{figure}
+
+Контракт System One задаёт вход и выход. Внутри Kev путь выглядит так:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+JSONL / HTTP
+   │
+   ├─ 1. load\PYGZus{}records / SystemOneRequest     kev.data, kev.api
+   ├─ 2. to\PYGZus{}record: render + option\PYGZus{}text     kev.api
+   ├─ 3. materialize: label \PYGZhy{}\PYGZgt{} index         kev.data
+   ├─ 4. encode: tokens, seg, pos, opt       kev.model
+   ├─ 5. forward: hidden states              kev.model.DecisionModel
+   ├─ 6. pointer head: logits per option     kev.model.PointerHead
+   ├─ 7. softmax + to\PYGZus{}answers                kev.model, kev.api
+   └─ 8. HTTP body / benchmark row           kev.serve, kev.benchmark
+\end{Verbatim}
+\end{kevcodebox}
+
+На уровне обучения шаги 1--4 те же, но запись приходит не из HTTP, а из \texttt{kev.suite} или \texttt{kev.data.build}; шаг 7 заменён лоссом, а шаг 8 --- записью \texttt{training\_metrics.json}. Именно поэтому в \texttt{data.py} есть \texttt{materialize}: она вызывает \texttt{api.to\_record}, а не повторяет рендеринг. Одна функция владеет текстом, и обучение с serving смотрят на один и тот же байтовый результат.
+
+Разберём шаги по одному.
+
+\textbf{Шаг 1. Запись.} В обучении \texttt{kev.data.load\_records} читает JSONL и проверяет, что у каждого вопроса есть \texttt{label}. В serving FastAPI разбирает тело в \texttt{SystemOneRequest} из \texttt{kev.api}; Pydantic проверяет типы, число вариантов (\texttt{MAX\_OPTIONS\ =\ 255}) и то, что вопросов хотя бы один. На этом шаге ещё нет ни одного токена.
+
+\textbf{Шаг 2. Рендеринг.} \texttt{api.to\_record} превращает \texttt{state} в текст: строки остаются строками, объекты --- парами \texttt{поле:\ значение}, массивы --- строками с дефисами. \texttt{render} сохраняет имена полей, потому что для модели это подсказки. Инструкции рендерятся той же функцией. Варианты \texttt{choice} собираются как \texttt{имя} или \texttt{имя:\ описание}; \texttt{noul} --- как два варианта \texttt{no} и \texttt{yes}; \texttt{score} --- как список описаний уровней. Заодно строится \texttt{meta}: \texttt{id}, \texttt{type}, \texttt{keys} и \texttt{legend} для \texttt{score}. \texttt{keys} --- это то, под какими именами вернутся вероятности; их выдаёт \texttt{api.question\_keys}, и ни один другой модуль не должен выводить их самостоятельно.
+
+\textbf{Шаг 3. Метка.} \texttt{data.materialize} берёт результат \texttt{to\_record}, добавляет к каждому вопросу \texttt{label} --- индекс правильного варианта для \texttt{choice}, \texttt{int(bool)} для \texttt{noul}, номер уровня для \texttt{score}. Здесь же появляются \texttt{src}, \texttt{qtype}, \texttt{qid} и \texttt{keys}. Если у вопроса есть мягкая цель \texttt{target}, она нормируется по тем же ключам. После этого запись готова к токенизации: это обычный словарь \texttt{\{"state":\ str,\ "questions":\ {[}...{]}\}}.
+
+\textbf{Шаг 4. Токенизация.} \texttt{model.encode} --- единственное место, где текст становится id. Он добавляет пять служебных токенов, режет state и ветки по лимитам, строит \texttt{seg} (номер вопроса, 0 --- state), \texttt{pos} (позиции, которые перезапускаются после state) и \texttt{opt} (номер варианта внутри вопроса). Подробности --- в главе 10.
+
+\textbf{Шаг 5. Forward.} \texttt{DecisionModel.forward\_batch} выбирает упакованную форму или построчную. На attention-only базе с коротким packed-входом это один вызов backbone под блочно-каузальной маской. На гибридной Qwen3.5/3.8 --- по одной каузальной строке на вопрос. В обоих случаях возвращаются скрытые состояния, а не логиты.
+
+\textbf{Шаг 6. Pointer head.} \texttt{PointerHead} берёт вектор на \texttt{\textless{}decide\textgreater{}} и векторы на \texttt{\textless{}/opt\textgreater{}} каждого варианта, считает скалярные произведения и превращает их в логиты. Это маленькая линейная голова; у неё нет словаря и нет генерации.
+
+\textbf{Шаг 7. Вероятности.} \texttt{softmax} по логитам даёт распределение. \texttt{api.to\_answers} переводит его в форму контракта: для \texttt{noul} --- вероятность \texttt{true}, для \texttt{choice} --- argmax, словарь вероятностей и \texttt{confidence}, для \texttt{score} --- ожидаемый уровень, \texttt{legend} и \texttt{confidence}.
+
+\textbf{Шаг 8. Транспорт.} \texttt{kev.serve} добавляет \texttt{usage}, \texttt{latency\_ms}, заголовок запроса и отдаёт JSON. \texttt{kev.benchmark} вместо этого сравнивает распределение с меткой и пишет строку в \texttt{rows.json}. Оба --- потребители одного и того же внутреннего результата.
+
+\begin{kevcallout}{Под капотом}{accent}
+В \texttt{data.materialize} и \texttt{serve.answer} вызывается один и тот же \texttt{api.to\_record}. Разница только в том, что serving может сначала применить \texttt{with\_date\_facts}, а обучение --- нет. Это осознанная асимметрия: препроцессор дат включается флагом (\texttt{KEV\_DATE\_FACTS=1}), а не по умолчанию, и его эффект измеряется отдельно.
+\end{kevcallout}
+
+\section{Карта каталогов}
+
+Репозиторий большой, но у каждого файла есть одна зона ответственности. Таблица ниже --- сжатая карта; её стоит держать рядом, когда вы ищете, «где же это происходит».
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Путь
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что здесь живёт
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{kev/api.py} & Контракт System One: Pydantic-модели, \texttt{render}, \texttt{to\_record}, \texttt{to\_answers}, \texttt{question\_keys}, формулы \texttt{confidence}, \texttt{with\_date\_facts}. \\
+\texttt{kev/data.py} & Публичные датасеты и JSONL в обучающие запросы: \texttt{Source}, \texttt{build}, \texttt{load\_records}, \texttt{materialize}, аугментации \texttt{augment}/\texttt{none\_pair}, политика trainable/eval-only. \\
+\texttt{kev/suite.py} & Замороженные suite: манифест, \texttt{load\_split}, \texttt{validate\_training}, \texttt{CONTEXT}, хэши, UTF-8-хелперы. \\
+\texttt{kev/model.py} & Токенизация и модель: \texttt{encode}, \texttt{branch\_mask}, \texttt{fits}, лимиты \texttt{MAX\_*}/\texttt{SERVE\_*}, \texttt{PointerHead}, \texttt{DecisionModel}, построчная форма. \\
+\texttt{kev/train.py} & Цикл обучения LoRA/full-weight: \texttt{training\_requests}, \texttt{encode\_batch}, лоссы, оптимизатор, сохранение рана. \\
+\texttt{kev/full\_ft.py} & Полновесное обучение: \texttt{MasterAdamW}, FSDP2, resume points, \texttt{save\_backbone}. \\
+\texttt{kev/shared\_prefix.py} & Учебный проход «state один раз, ветки от него» для гибридных баз. \\
+\texttt{kev/checkpoint.py} & Единственный читатель \texttt{head.pt}: \texttt{Checkpoint}, \texttt{Meta}, правило LoRA-vs-full, \texttt{LoadOptions}, \texttt{warm\_start}. \\
+\texttt{kev/serve.py} & FastAPI, очередь, один модельный поток, prefix cache, маршруты \texttt{/v1/*}. \\
+\texttt{kev/predictors.py} & \texttt{LocalPredictor}, \texttt{RemotePredictor}, \texttt{JevPredictor} --- общий интерфейс для benchmark и сравнений. \\
+\texttt{kev/benchmark.py} & Прогон suite, \texttt{rows.json}, \texttt{report.json}, CLI оценки. \\
+\texttt{kev/metrics.py} & Чистые метрики: ECE/Brier/NLL, coverage/AURC, температура, OOF, paired bootstrap. \\
+\texttt{kev/calibrate.py}, \texttt{kev/compare.py} & Отчёт по температуре на ваших строках и парное сравнение двух прогонов. \\
+\texttt{kev/experiment.py}, \texttt{kev/rounds.py}, \texttt{kev/autoresearch.py} & Исследовательский контур: конфигурационные trials, зарегистрированные раунды, сессии под бюджетом. \\
+\texttt{kev/mlx\_model.py} & Apple Silicon: mlx-lm backbone, тот же encoder и \texttt{PointerHead}, слияние LoRA в fp32. \\
+\texttt{kev/fused\_qwen35.py}, \texttt{kev/cuda\_graphs.py} & CUDA-ускорение serving: fused-ядра и повтор проходов графами. \\
+\texttt{kev/publish.py}, \texttt{scripts/} & Публикация рана на Hub и скрипты сборки/чтения/калибровки. \\
+\texttt{tests/} & Исполняемые факты о поведении; \texttt{test\_conventions.py} --- таблица канонических домов. \\
+\texttt{book/} & Эта книга: \texttt{src/}, \texttt{code/}, \texttt{data/}; сборка в PDF. \\
+\end{longtable}
+
+Карта отвечает не только «где код», но и «кто не должен делать чужую работу». \texttt{serve.py} не рендерит текст сам, \texttt{train.py} не пишет \texttt{head.pt} вручную, \texttt{benchmark.py} не считает ECE своими формулами. Каждое такое дублирование ловит \texttt{tests/test\_conventions.py}.
+
+\section{Путь записи: от JSONL до тензора}
+
+Проследим одну запись по функциям. В обучении всё начинается с \texttt{load\_records}; в serving --- с \texttt{SystemOneRequest}. Ниже --- учебный путь, соответствующий обоим.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+load\PYGZus{}records(\PYGZdq{}train.jsonl\PYGZdq{})                     kev.data
+  \PYGZhy{}\PYGZgt{} \PYGZob{}\PYGZdq{}state\PYGZdq{}: \PYGZob{}...\PYGZcb{}, \PYGZdq{}questions\PYGZdq{}: \PYGZob{}...\PYGZcb{}, \PYGZdq{}\PYGZus{}meta\PYGZdq{}: \PYGZob{}...\PYGZcb{}\PYGZcb{}
+materialize(record)                             kev.data
+  \PYGZhy{}\PYGZgt{} api\PYGZus{}request(record)                        kev.data
+     \PYGZhy{}\PYGZgt{} \PYGZob{}\PYGZdq{}state\PYGZdq{}: ..., \PYGZdq{}questions\PYGZdq{}: \PYGZob{}id: \PYGZob{}type, instructions, criteria\PYGZcb{}\PYGZcb{}\PYGZcb{}
+  \PYGZhy{}\PYGZgt{} SystemOneRequest.model\PYGZus{}validate(...)       kev.api
+  \PYGZhy{}\PYGZgt{} to\PYGZus{}record(req)                             kev.api
+     \PYGZhy{}\PYGZgt{} render(state), render(instructions), option\PYGZus{}text(...)
+     \PYGZhy{}\PYGZgt{} rec = \PYGZob{}\PYGZdq{}state\PYGZdq{}: str, \PYGZdq{}questions\PYGZdq{}: [\PYGZob{}instr, options, label: 0\PYGZcb{}]\PYGZcb{}
+     \PYGZhy{}\PYGZgt{} meta = [\PYGZob{}\PYGZdq{}id\PYGZdq{}, \PYGZdq{}type\PYGZdq{}, \PYGZdq{}keys\PYGZdq{}, \PYGZdq{}legend\PYGZdq{}?\PYGZcb{}]
+  \PYGZhy{}\PYGZgt{} labels/keys/target attached                kev.data
+     \PYGZhy{}\PYGZgt{} \PYGZob{}\PYGZdq{}state\PYGZdq{}: str, \PYGZdq{}questions\PYGZdq{}: [\PYGZob{}instr, options, label: int, keys, qid, qtype\PYGZcb{}]\PYGZcb{}
+model.encode(tok, rec, strict=True)             kev.model
+  \PYGZhy{}\PYGZgt{} \PYGZob{}\PYGZdq{}ids\PYGZdq{}, \PYGZdq{}seg\PYGZdq{}, \PYGZdq{}pos\PYGZdq{}, \PYGZdq{}opt\PYGZdq{}, \PYGZdq{}decide\PYGZus{}idx\PYGZdq{}, \PYGZdq{}opt\PYGZus{}idx\PYGZdq{}, \PYGZdq{}labels\PYGZdq{}, ...\PYGZcb{}
+model.forward\PYGZus{}batch([enc])                      kev.model
+  \PYGZhy{}\PYGZgt{} [[logits\PYGZus{}q1, logits\PYGZus{}q2, ...]]
+model.probs(enc)                                kev.model
+  \PYGZhy{}\PYGZgt{} [[p\PYGZus{}q1, p\PYGZus{}q2, ...]]                        (softmax, CPU)
+to\PYGZus{}answers(probs, meta)                         kev.api
+  \PYGZhy{}\PYGZgt{} \PYGZob{}\PYGZdq{}team\PYGZdq{}: \PYGZob{}\PYGZdq{}type\PYGZdq{}: \PYGZdq{}choice\PYGZdq{}, \PYGZdq{}choice\PYGZdq{}: \PYGZdq{}billing\PYGZdq{}, \PYGZdq{}probabilities\PYGZdq{}: \PYGZob{}...\PYGZcb{}, \PYGZdq{}confidence\PYGZdq{}: ...\PYGZcb{}\PYGZcb{}
+\end{Verbatim}
+\end{kevcodebox}
+
+Разберём промежуточные структуры, потому что именно в них чаще всего смотрят при отладке.
+
+\texttt{load\_records} возвращает «размеченный запрос»: state, questions и \texttt{\_meta}. В \texttt{\_meta} лежат \texttt{source}, \texttt{id}, \texttt{row}, \texttt{split}, \texttt{text\_sha256}, \texttt{group\_id}. Для файла пользователя \texttt{source} равен \texttt{custom}, а \texttt{id} --- номер строки. Эти поля не уходят в модель; они нужны, чтобы дедуплицировать данные, группировать split и печатать провенанс.
+
+\texttt{to\_record} возвращает пару \texttt{(rec,\ meta)}. В \texttt{rec{[}"state"{]}} уже плоский текст. В \texttt{rec{[}"questions"{]}} --- список, а не словарь: порядок вопросов фиксирован порядком ключей во входном JSON. У каждого вопроса есть \texttt{instr}, \texttt{options} и заглушка \texttt{label:\ 0}; настоящую метку ставит \texttt{materialize}. \texttt{meta} хранит \texttt{keys} --- имена, под которыми будут отданы вероятности. Для \texttt{choice} это ключи \texttt{criteria}, для \texttt{noul} --- \texttt{{[}"false",\ "true"{]}}, для \texttt{score} --- строки \texttt{"0"}, \texttt{"1"}, \ldots{} Именно \texttt{meta}, а не порядок вариантов, связывает логиты с ответом.
+
+\texttt{model.encode} возвращает словарь с шестью важными полями. \texttt{ids} --- токены; \texttt{seg} --- сегмент каждого токена (0 для state, \texttt{k} для вопроса \texttt{k}); \texttt{pos} --- позиции; \texttt{opt} --- номер варианта внутри вопроса или служебные \texttt{OPT\_NONE}, \texttt{OPT\_DECIDE}; \texttt{decide\_idx} --- индексы токена \texttt{\textless{}decide\textgreater{}}; \texttt{opt\_idx} --- индексы \texttt{\textless{}/opt\textgreater{}} для каждого варианта. Плюс \texttt{labels} и флаг \texttt{state\_truncated}. Этого достаточно, чтобы посчитать forward и прочитать голову, не заглядывая обратно в текст.
+
+\texttt{forward\_batch} возвращает вложенный список: по одному списку логитов на запись, внутри --- по одному тензору на вопрос. \texttt{probs} применяет \texttt{softmax} и переносит результат на CPU. Всё, что дальше, работает уже с числами.
+
+\section{Forward: от токенов до логитов}
+
+\texttt{DecisionModel.forward\_batch} --- развилка. Сначала \texttt{rows\_form(encs)} отвечает, можно ли упаковать все вопросы в одну последовательность. На гибридной базе ответ всегда «нет»: рекуррентные слои DeltaNet не умеют блочно-каузальную маску. На attention-only базе ответ «нет» только если packed-последовательность длиннее \texttt{SERVE\_MAX\_PACKED} (16 384 токена): маска \texttt{L\ ×\ L} растёт квадратично, и её дешевле заменить строками.
+
+В упакованной ветке \texttt{hidden\_batch} собирает \texttt{{[}B,\ L{]}} id и позиции, строит аддитивную маску \texttt{{[}B,\ 1,\ L,\ L{]}} через \texttt{branch\_mask\_batch} и вызывает backbone. Результат --- \texttt{{[}B,\ L,\ d{]}} в fp32. Затем \texttt{\_readout} для каждого вопроса берёт строку \texttt{\textless{}decide\textgreater{}} и строки \texttt{\textless{}/opt\textgreater{}} и передаёт их в \texttt{head}.
+
+В построчной ветке \texttt{forward\_rows\_batch} вызывает \texttt{rows\_of}, который режет encoding на state и ветки. Каждая ветка становится отдельной каузальной строкой \texttt{state\ +\ branch}; \texttt{\_rows\_hidden} прогоняет их через backbone порциями \texttt{rows\_per\_pass}, а \texttt{head} читает те же смещения. По построению вопросы изолированы: строка вопроса \texttt{k} не содержит токенов вопроса \texttt{j}. На attention-only модели это математически эквивалентно packed-форме; тест \texttt{test\_rows\_match\_packed} проверяет совпадение с точностью fp32.
+
+У построчной формы есть цена: state пересчитывается для каждого вопроса. В обучении это принимают; в serving state считается один раз и кладётся в prefix cache (\texttt{DecisionModel.prefix}, \texttt{probs\_with\_prefix}). Поэтому serving и обучение дают одинаковые вероятности, но разные профили памяти и времени.
+
+\section{Обратный путь: от вероятностей к ответу}
+
+\texttt{api.to\_answers} --- вторая половина контракта. Она получает список распределений и \texttt{meta} и собирает ответ по типу.
+
+Для \texttt{noul} берётся \texttt{p{[}1{]}}, вероятность \texttt{true}. Для \texttt{choice} --- argmax по \texttt{p}, словарь \texttt{keys{[}i{]}\ -\textgreater{}\ p{[}i{]}} и \texttt{confidence} по формуле \texttt{(p\_max\ -\ 1/K)\ /\ (1\ -\ 1/K)}. Для \texttt{score} --- математическое ожидание номера уровня, \texttt{legend} из \texttt{meta} и \texttt{score\_confidence}, которая измеряет близость распределения к модальному уровню. Все числа округляются до четырёх знаков: при 255 вариантах сумма округлённых вероятностей всё ещё укладывается в допуск контракта.
+
+Здесь важно, что \texttt{to\_answers} не знает, откуда взялись вероятности. Ей всё равно, посчитал ли их torch на CUDA, MLX на Metal или удалённый сервер. Это свойство и позволяет \texttt{kev.benchmark} оценивать Jev через \texttt{-\/-remote}: тот же \texttt{to\_answers}, другой источник распределений.
+
+\section{Канонические дома}
+
+В репозитории есть правило: у каждого факта один дом. Если факт нужен в двух местах, вызывается хелпер, а не копируется формула. \texttt{tests/test\_conventions.py} --- исполняемая таблица этих правил. Она сканирует \texttt{kev/}, \texttt{scripts/}, \texttt{space/}, \texttt{tests/} и \texttt{modal\_app.py} и падает, если находит вторую копию.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Факт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Канонический дом
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Чтение и запись \texttt{head.pt} & \texttt{kev.checkpoint} (\texttt{Meta}, \texttt{read\_meta}, \texttt{write\_meta}) \\
+Переменные \texttt{KEV\_DTYPE}, \texttt{KEV\_MERGE}, \texttt{KEV\_ATTN}, \texttt{KEV\_LORA\_SCALE}, \texttt{KEV\_TEMPERATURE}, \texttt{KEV\_BACKEND}, \texttt{KEV\_CUDA\_GRAPHS}, \texttt{KEV\_FUSED} & \texttt{LoadOptions.from\_env} \\
+LoRA это или полные веса, где шарды & \texttt{Checkpoint.full}, \texttt{Checkpoint.shards} \\
+Превращение чекпоинта в модель & \texttt{kev.checkpoint} (\texttt{Checkpoint.load}) \\
+Ключи вариантов & \texttt{api.question\_keys} \\
+Учебный контекст & \texttt{model.MAX\_STATE}/\texttt{MAX\_BRANCH}/\texttt{MAX\_PACKED}, \texttt{model.training\_context}, \texttt{model.fits} \\
+UTF-8 JSON/JSONL & \texttt{kev.suite.read\_json}/\texttt{write\_json}/\texttt{read\_jsonl}/\texttt{write\_jsonl} \\
+Манифест suite & \texttt{kev.suite.read\_manifest} \\
+Хэш нормализованного текста & \texttt{kev.suite.text\_digest} \\
+Выбор устройства & \texttt{kev.device} \\
+\end{longtable}
+
+Почему это важно для чтения кода? Потому что «очевидное» место часто не является домом. Например, \texttt{serve.py} не читает \texttt{KEV\_DTYPE} сам: он вызывает \texttt{LoadOptions.from\_env} и потом меняет дефолты для serving. \texttt{benchmark.py} не сравнивает \texttt{head.pt} с файлами адаптера: это делает \texttt{Checkpoint.full}. Если вы добавляете новую настройку, сначала найдите её дом, и только потом пишите код.
+
+\begin{kevcallout}{Практика}{practice}
+Когда поведение кажется странным, начните с \texttt{tests/test\_conventions.py}. Если правило уже есть, тест покажет, какой хелпер надо звать. Если правила нет, добавьте строку в таблицу --- это дешевле, чем искать вторую копию формулы через полгода.
+\end{kevcallout}
+
+\section{Где расходятся обучение и serving}
+
+На уровне текста обучение и serving идентичны: обе стороны идут через \texttt{to\_record}. Дальше начинаются различия, которые полезно держать в голове.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Аспект
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Обучение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Serving
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Источник записи & suite, \texttt{build}, \texttt{load\_records} & HTTP-запрос \\
+Аугментация & \texttt{augment}, \texttt{none\_pair}, permutation & нет \\
+Контекст & 384 state / 1024 branch / 2048 packed & 8192 / 8192 / 16384 \\
+Строгость & \texttt{strict=True}, длинное --- ошибка & state обрезается, ветка --- 422 \\
+Форма & packed или rows; \texttt{shared\_prefix} для full-weight & packed или rows; prefix cache \\
+Выход & лосс, градиенты & \texttt{to\_answers}, JSON \\
+Температура & всегда 1.0 & из \texttt{head.pt} или \texttt{KEV\_TEMPERATURE} \\
+\end{longtable}
+
+Два следствия. Первое: запись, которую модель видела в обучении, не должна быть длиннее учебного контекста; иначе \texttt{fits} отбросит её ещё до тренировки. Второе: serving принимает более длинный вход, но качество на нём не обещано. Это не баг, а граница обученного распределения; глава 10 разбирает лимиты, глава 13 --- поведение сервера.
+
+Есть и третье, менее очевидное: \texttt{option\_isolation} меняет форму и маску, но не текст. Если чекпоинт обучен с изоляцией вариантов, serving должен включить её из \texttt{head.pt}; \texttt{Checkpoint.load} так и делает. Ручная сборка \texttt{DecisionModel} без чтения \texttt{Meta} легко забудет этот флаг и получит другие вероятности при том же тексте.
+
+\section{Что читать дальше}
+
+Дальше книга идёт вглубь по тому же пути. Глава 10 разбирает шаг 4: токенизатор, пять делимитеров, маски и лимиты. Глава 11 --- шаги 5--6: гибридный backbone, LoRA, pointer head и две формы forward. Глава 12 --- шаг 0, который остался за кадром: как чекпоинт превращается в модель, какие у него поля и какие переменные окружения меняют загрузку. Глава 13 возвращается к шагу 8 и показывает, как всё это живёт в одном серверном потоке.
+
+Если вы хотите не читать, а потрогать, начните с \texttt{runs/smoke}: учебный прогон на минуту создаёт настоящий run directory с \texttt{head.pt}, адаптером и токенизатором. Дальше \texttt{Checkpoint.load} и \texttt{model.probs} дадут те же структуры, которые разобраны выше.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите любую строку из \texttt{evals/smoke-v1} (development), вызовите \texttt{api.to\_record} и \texttt{data.materialize}. Выпишите \texttt{state}, \texttt{options}, \texttt{keys} и \texttt{label}. Совпадает ли \texttt{label} с индексом правильного варианта?
+\item
+  Проследите \texttt{model.encode} на записи с двумя вопросами и тремя вариантами в каждом. Нарисуйте \texttt{seg}, \texttt{pos} и \texttt{opt} по индексам. Где заканчивается state и начинается каждая ветка?
+\item
+  Запустите \texttt{DecisionModel.forward\_batch} на attention-only базе и на гибридной. Какая ветка \texttt{rows\_form} сработала? Сравните вероятности с \texttt{forward\_rows\_batch} и объясните, почему они должны совпасть.
+\item
+  Найдите в \texttt{tests/test\_conventions.py} три правила, которые вы могли бы нарушить, если бы писали новый модуль загрузки. Какой хелпер вызывает каждое из них?
+\item
+  Добавьте в \texttt{to\_record} гипотетический четвёртый тип вопроса. Какие поля \texttt{meta} и \texttt{to\_answers} пришлось бы изменить? Почему \texttt{question\_keys} --- правильное место для ключей, а не сам \texttt{to\_answers}?
+\item
+  Сравните \texttt{serve.answer} и \texttt{benchmark} на одной записи. Где именно они расходятся: в рендеринге, в контексте или в сериализации? Найдите место в коде.
+\end{enumerate}

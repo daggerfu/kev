@@ -1,0 +1,416 @@
+В главе 31 мы разобрали общий механизм: decoder даёт hidden states, pointer head читает состояния на границах вариантов, cross-entropy обучает выбор. Теперь сделаем это на двух конкретных decoder-семействах. \textbf{SmolLM2} --- готовая компактная LLM от Hugging Face, которую можно загрузить одной строкой и дообучить под decision-задачу. \textbf{nanoGPT} --- минимальная GPT-реализация Карпати, удобная как «прозрачный» decoder: в ней видно каждый блок, и её легко превратить в decision model, не таща за собой тяжёлую инфраструктуру.
+
+Обе модели каузальные. Это значит, что маска и изоляция вариантов работают так же, как в Kev: общий prefix виден всем, вариант видит prefix и свои токены, \texttt{decision}-токен видит выбранный контекст. Разница не в математике, а в упаковке: SmolLM2 даёт готовый словарь, веса и экосистему \texttt{transformers}; nanoGPT даёт контроль над каждой строкой.
+
+\section{Когда брать маленький decoder}
+
+SmolLM2 и nanoGPT полезны в разных ситуациях.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что это
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда брать
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ограничение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{HuggingFaceTB/SmolLM2-135M} & готовый decoder LLM & нужен реальный язык, быстрый LoRA/полный fine-tune, мало GPU & качество ниже 4B/9B \\
+\texttt{HuggingFaceTB/SmolLM2-360M} & тот же семейство, больше & лучший компромисс качества и цены на одной T4/L4 & всё ещё маленький контекст/знания \\
+\texttt{HuggingFaceTB/SmolLM2-1.7B} & крупный SmolLM2 & нужен сильный маленький decoder без перехода к Qwen-4B & уже заметная память \\
+nanoGPT & учебный GPT-код & нужно понять/контролировать каждую деталь, свой датасет, эксперименты & нет предобученного языкового знания \\
+\end{longtable}
+
+Практическое правило: если задача на естественном языке и данных немного, начинайте с предобученного SmolLM2. Если вы изучаете механику или у вас узкий синтетический формат, nanoGPT/мини-GPT удобнее как лаборатория.
+
+\begin{kevcallout}{Ловушка}{trap}
+Маленькая модель может уверенно ошибаться. SmolLM2-135M после обучения на 2 000 примеров легко показывает 90\% accuracy на чистом синтетическом тесте и 55\% на реальных формулировках. Держите отдельный development-набор с «грязными» примерами.
+\end{kevcallout}
+
+\section{Общая схема: decoder -\textgreater{} pointer head}
+
+Независимо от базы, обвязка одна:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state + question + options
+          |
+      tokenizer / encode
+          |
+      decoder forward
+          |
+  hidden states [B, L, H]
+      |             |
+ option \PYGZlt{}/opt\PYGZgt{}    \PYGZlt{}decide\PYGZgt{}
+      |             |
+   [B, K, H]      [B, H]
+          \PYGZbs{}       /
+         PointerHead
+              |
+          logits [B, K]
+\end{Verbatim}
+\end{kevcodebox}
+
+Код головы можно взять почти без изменений из главы 31:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{torch}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{nn}
+
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{PointerHead}\PYG{p}{(}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{Module}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{hidden}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{,} \PYG{n}{proj}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{256}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n+nb}{super}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{q} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{hidden}\PYG{p}{,} \PYG{n}{proj}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{k} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{hidden}\PYG{p}{,} \PYG{n}{proj}\PYG{p}{)}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{h}\PYG{p}{:} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor}\PYG{p}{,} \PYG{n}{option\PYGZus{}pos}\PYG{p}{:} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor}\PYG{p}{,} \PYG{n}{decide\PYGZus{}pos}\PYG{p}{:} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor}\PYG{p}{)}\PYG{p}{:}
+        \PYG{c+c1}{\PYGZsh{} h: [B, L, H], option\PYGZus{}pos: [B, K], decide\PYGZus{}pos: [B]}
+        \PYG{n}{b} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{arange}\PYG{p}{(}\PYG{n}{h}\PYG{o}{.}\PYG{n}{size}\PYG{p}{(}\PYG{l+m+mi}{0}\PYG{p}{)}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{h}\PYG{o}{.}\PYG{n}{device}\PYG{p}{)}
+        \PYG{n}{opt} \PYG{o}{=} \PYG{n}{h}\PYG{p}{[}\PYG{n}{b}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]}\PYG{p}{,} \PYG{n}{option\PYGZus{}pos}\PYG{p}{]}      \PYG{c+c1}{\PYGZsh{} [B, K, H]}
+        \PYG{n}{dec} \PYG{o}{=} \PYG{n}{h}\PYG{p}{[}\PYG{n}{b}\PYG{p}{,} \PYG{n}{decide\PYGZus{}pos}\PYG{p}{]}                \PYG{c+c1}{\PYGZsh{} [B, H]}
+        \PYG{n}{logits} \PYG{o}{=} \PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{q}\PYG{p}{(}\PYG{n}{dec}\PYG{p}{)}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{k}\PYG{p}{(}\PYG{n}{opt}\PYG{p}{)}\PYG{p}{)}\PYG{o}{.}\PYG{n}{sum}\PYG{p}{(}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{)} \PYG{o}{/} \PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{q}\PYG{o}{.}\PYG{n}{out\PYGZus{}features} \PYG{o}{*}\PYG{o}{*} \PYG{l+m+mf}{0.5}\PYG{p}{)}
+        \PYG{k}{return} \PYG{n}{logits}
+\end{Verbatim}
+\end{kevcodebox}
+
+Этот же контракт используется в Kev (\texttt{kev/model.py}): \texttt{PointerHead} проецирует состояние решения и состояния опций в общее пространство и считает скалярное произведение.
+
+\section{SmolLM2: готовый decoder из Hugging Face}
+
+SmolLM2 --- обычная causal LM. Для decision-модели нам не нужен метод \texttt{generate}; нужен прямой проход модели и \texttt{last\_hidden\_state}.
+
+\subsection*{Загрузка}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{transformers}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{AutoModelForCausalLM}\PYG{p}{,} \PYG{n}{AutoTokenizer}
+
+\PYG{n}{model\PYGZus{}id} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{HuggingFaceTB/SmolLM2\PYGZhy{}135M\PYGZhy{}Instruct}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{tok} \PYG{o}{=} \PYG{n}{AutoTokenizer}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}\PYG{n}{model\PYGZus{}id}\PYG{p}{)}
+\PYG{n}{model} \PYG{o}{=} \PYG{n}{AutoModelForCausalLM}\PYG{o}{.}\PYG{n}{from\PYGZus{}pretrained}\PYG{p}{(}
+    \PYG{n}{model\PYGZus{}id}\PYG{p}{,}
+    \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{bfloat16} \PYG{k}{if} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{cuda}\PYG{o}{.}\PYG{n}{is\PYGZus{}available}\PYG{p}{(}\PYG{p}{)} \PYG{k}{else} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{float32}\PYG{p}{,}
+    \PYG{n}{device\PYGZus{}map}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{auto}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{if} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{cuda}\PYG{o}{.}\PYG{n}{is\PYGZus{}available}\PYG{p}{(}\PYG{p}{)} \PYG{k}{else} \PYG{k+kc}{None}\PYG{p}{,}
+\PYG{p}{)}
+\PYG{n}{model}\PYG{o}{.}\PYG{n}{config}\PYG{o}{.}\PYG{n}{output\PYGZus{}hidden\PYGZus{}states} \PYG{o}{=} \PYG{k+kc}{False}  \PYG{c+c1}{\PYGZsh{} нам нужен только last\PYGZus{}hidden\PYGZus{}state}
+\end{Verbatim}
+\end{kevcodebox}
+
+Для обучения на T4 обычно достаточно \texttt{135M} или \texttt{360M} в bf16/fp16. Если память tight, включайте gradient checkpointing и маленький batch.
+
+\subsection*{Рендеринг decision-записи}
+
+SmolLM2 не знает про \texttt{\textless{}opt\textgreater{}}/\texttt{\textless{}decide\textgreater{}} как про специальные decision-токены, поэтому есть два пути.
+
+\textbf{Путь A (быстрый).} Использовать обычные текстовые маркеры и следить, чтобы они не встречались в данных.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{OPT} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{\PYGZlt{}opt\PYGZgt{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{\PYGZdq{}}
+\PYG{n}{DECIDE} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{\PYGZlt{}decide\PYGZgt{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{\PYGZdq{}}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{render}\PYG{p}{(}\PYG{n}{state}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{question}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{options}\PYG{p}{:} \PYG{n+nb}{dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{str}\PYG{p}{]}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n+nb}{tuple}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{list}\PYG{p}{[}\PYG{n+nb}{int}\PYG{p}{]}\PYG{p}{,} \PYG{n+nb}{int}\PYG{p}{]}\PYG{p}{:}
+    \PYG{n}{text} \PYG{o}{=} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{STATE:}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{state}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{QUESTION:}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{question}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{OPTIONS:}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{c+c1}{\PYGZsh{} offsets считаем по токенам после токенизации частей}
+    \PYG{c+c1}{\PYGZsh{} (в production лучше считать через tokenizer offsets)}
+    \PYG{k}{return} \PYG{n}{text}\PYG{p}{,} \PYG{p}{[}\PYG{p}{]}\PYG{p}{,} \PYG{l+m+mi}{0}
+\end{Verbatim}
+\end{kevcodebox}
+
+\textbf{Путь B (правильный для обучения).} Добавить специальные токены и resize embeddings. Это ближе к Kev, но Kev избегает resize, переиспользуя существующие токены базы. Для SmolLM2 проще явно добавить токены:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{special} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{additional\PYGZus{}special\PYGZus{}tokens}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZlt{}opt\PYGZgt{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZlt{}decide\PYGZgt{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{\PYGZcb{}}
+\PYG{n}{added} \PYG{o}{=} \PYG{n}{tok}\PYG{o}{.}\PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{p}{(}\PYG{n}{special}\PYG{p}{)}
+\PYG{n}{model}\PYG{o}{.}\PYG{n}{resize\PYGZus{}token\PYGZus{}embeddings}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+После \texttt{resize\_token\_embeddings} новые эмбеддинги инициализированы случайно, поэтому их нужно обучить (хотя бы вместе с head/LoRA).
+
+\subsection*{Сборка packed input}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{build\PYGZus{}example}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{state}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{options}\PYG{p}{:} \PYG{n+nb}{dict}\PYG{p}{[}\PYG{n+nb}{str}\PYG{p}{,} \PYG{n+nb}{str}\PYG{p}{]}\PYG{p}{,} \PYG{n}{answer}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{max\PYGZus{}len}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{512}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{state\PYGZus{}ids} \PYG{o}{=} \PYG{n}{tok}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{STATE:}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{state}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{OPTIONS:}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+    \PYG{n}{ids} \PYG{o}{=} \PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{state\PYGZus{}ids}\PYG{p}{)}
+    \PYG{n}{seg} \PYG{o}{=} \PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}
+    \PYG{n}{option\PYGZus{}pos} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+
+    \PYG{k}{for} \PYG{n}{i}\PYG{p}{,} \PYG{p}{(}\PYG{n}{key}\PYG{p}{,} \PYG{n}{desc}\PYG{p}{)} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{options}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,} \PYG{n}{start}\PYG{o}{=}\PYG{l+m+mi}{1}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{chunk} \PYG{o}{=} \PYG{n}{tok}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{key}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{desc}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZlt{}opt\PYGZgt{}}\PYG{l+s+se}{\PYGZbs{}n}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+        \PYG{n}{ids}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{n}{chunk}\PYG{p}{)}
+        \PYG{n}{seg}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{p}{[}\PYG{n}{i}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{chunk}\PYG{p}{)}\PYG{p}{)}
+        \PYG{c+c1}{\PYGZsh{} позиция последнего токена маркера \PYGZlt{}opt\PYGZgt{} внутри этого chunk}
+        \PYG{n}{opt\PYGZus{}id} \PYG{o}{=} \PYG{n}{tok}\PYG{o}{.}\PYG{n}{convert\PYGZus{}tokens\PYGZus{}to\PYGZus{}ids}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZlt{}opt\PYGZgt{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+        \PYG{c+c1}{\PYGZsh{} ищем справа налево на всякий случай}
+        \PYG{n}{pos} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1} \PYG{o}{\PYGZhy{}} \PYG{n}{chunk}\PYG{p}{[}\PYG{p}{:}\PYG{p}{:}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{]}\PYG{o}{.}\PYG{n}{index}\PYG{p}{(}\PYG{n}{opt\PYGZus{}id}\PYG{p}{)}
+        \PYG{n}{option\PYGZus{}pos}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n}{pos}\PYG{p}{)}
+
+    \PYG{n}{decide} \PYG{o}{=} \PYG{n}{tok}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZlt{}decide\PYGZgt{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{add\PYGZus{}special\PYGZus{}tokens}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+    \PYG{n}{ids}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{n}{decide}\PYG{p}{)}
+    \PYG{n}{seg}\PYG{o}{.}\PYG{n}{extend}\PYG{p}{(}\PYG{p}{[}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)} \PYG{o}{+} \PYG{l+m+mi}{1}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{decide}\PYG{p}{)}\PYG{p}{)}
+    \PYG{n}{decide\PYGZus{}pos} \PYG{o}{=} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1}
+
+    \PYG{n}{ids} \PYG{o}{=} \PYG{n}{ids}\PYG{p}{[}\PYG{p}{:}\PYG{n}{max\PYGZus{}len}\PYG{p}{]}
+    \PYG{n}{seg} \PYG{o}{=} \PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{n}{max\PYGZus{}len}\PYG{p}{]}
+    \PYG{n}{attn} \PYG{o}{=} \PYG{p}{[}\PYG{l+m+mi}{1}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}
+    \PYG{n}{option\PYGZus{}pos} \PYG{o}{=} \PYG{p}{[}\PYG{n}{p} \PYG{k}{for} \PYG{n}{p} \PYG{o+ow}{in} \PYG{n}{option\PYGZus{}pos} \PYG{k}{if} \PYG{n}{p} \PYG{o}{\PYGZlt{}} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)}\PYG{p}{]}
+    \PYG{n}{label} \PYG{o}{=} \PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)}\PYG{o}{.}\PYG{n}{index}\PYG{p}{(}\PYG{n}{answer}\PYG{p}{)}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{ids}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{attention\PYGZus{}mask}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{attn}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{segment\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{seg}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}pos}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{option\PYGZus{}pos}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decide\PYGZus{}pos}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{decide\PYGZus{}pos}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{label}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{label}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Этот код намеренно компактный. Для production-версии добавьте: проверку, что все \texttt{option\_pos} нашлись; паддинг; отсечение слишком длинного state; защиту от отсутствия \texttt{\textless{}opt\textgreater{}} в токенизации.
+
+\subsection*{Forward и loss}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n}{model}\PYG{p}{,} \PYG{n}{head}\PYG{p}{,} \PYG{n}{batch}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{out} \PYG{o}{=} \PYG{n}{model}\PYG{o}{.}\PYG{n}{model}\PYG{p}{(}
+        \PYG{n}{input\PYGZus{}ids}\PYG{o}{=}\PYG{n}{batch}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{input\PYGZus{}ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+        \PYG{n}{attention\PYGZus{}mask}\PYG{o}{=}\PYG{n}{batch}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{attention\PYGZus{}mask}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+        \PYG{n}{return\PYGZus{}dict}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,}
+    \PYG{p}{)}
+    \PYG{n}{h} \PYG{o}{=} \PYG{n}{out}\PYG{o}{.}\PYG{n}{last\PYGZus{}hidden\PYGZus{}state}  \PYG{c+c1}{\PYGZsh{} [B, L, H]}
+    \PYG{n}{logits} \PYG{o}{=} \PYG{n}{head}\PYG{p}{(}\PYG{n}{h}\PYG{p}{,} \PYG{n}{batch}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{option\PYGZus{}pos}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{batch}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decide\PYGZus{}pos}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} [B, K]}
+    \PYG{n}{loss} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{functional}\PYG{o}{.}\PYG{n}{cross\PYGZus{}entropy}\PYG{p}{(}\PYG{n}{logits}\PYG{p}{,} \PYG{n}{batch}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{labels}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{loss}\PYG{p}{,} \PYG{n}{logits}
+\end{Verbatim}
+\end{kevcodebox}
+
+Обратите внимание: вызывается \texttt{model.model(...)}, а не \texttt{model(...)}. У causal LM верхний wrapper обычно возвращает logits по словарю; нам нужны hidden states backbone. Для SmolLM2 это работает так же, как для Llama-подобных моделей.
+
+\subsection*{LoRA вместо полного обучения}
+
+Для \texttt{135M} можно обучать всё целиком. Для \texttt{360M/1.7B} на одной T4 практичнее LoRA:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{peft}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{LoraConfig}\PYG{p}{,} \PYG{n}{get\PYGZus{}peft\PYGZus{}model}
+
+\PYG{n}{config} \PYG{o}{=} \PYG{n}{LoraConfig}\PYG{p}{(}
+    \PYG{n}{r}\PYG{o}{=}\PYG{l+m+mi}{16}\PYG{p}{,}
+    \PYG{n}{lora\PYGZus{}alpha}\PYG{o}{=}\PYG{l+m+mi}{32}\PYG{p}{,}
+    \PYG{n}{lora\PYGZus{}dropout}\PYG{o}{=}\PYG{l+m+mf}{0.05}\PYG{p}{,}
+    \PYG{n}{target\PYGZus{}modules}\PYG{o}{=}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{q\PYGZus{}proj}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{k\PYGZus{}proj}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{v\PYGZus{}proj}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{o\PYGZus{}proj}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{gate\PYGZus{}proj}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{up\PYGZus{}proj}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{down\PYGZus{}proj}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+    \PYG{n}{task\PYGZus{}type}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{FEATURE\PYGZus{}EXTRACTION}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+\PYG{p}{)}
+\PYG{n}{model} \PYG{o}{=} \PYG{n}{get\PYGZus{}peft\PYGZus{}model}\PYG{p}{(}\PYG{n}{model}\PYG{p}{,} \PYG{n}{config}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{task\_type} здесь не \texttt{CAUSAL\_LM}: мы не учим генерацию следующего токена. В Kev используется своя обвязка поверх PEFT/модели; идея та же --- обучать маленькие адаптеры и pointer head.
+
+\section{nanoGPT: прозрачный decoder}
+
+nanoGPT полезен не как «ещё одна сильная модель», а как минимальный decoder, который можно прочитать целиком. Оригинальная идея Карпати --- маленький GPT на одном файле. Для decision-модели нам нужна та же механика: causal self-attention, блоки Transformer, hidden states.
+
+Ниже --- минимальный GPT-блок в стиле nanoGPT. Он не зависит от внешнего кода и показывает, что именно нужно decision-голове.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{math}
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{torch}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{torch}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{nn}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{torch}\PYG{n+nn}{.}\PYG{n+nn}{nn}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{functional} \PYG{k}{as} \PYG{n}{F}
+
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{CausalSelfAttention}\PYG{p}{(}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{Module}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{n\PYGZus{}embd}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{,} \PYG{n}{n\PYGZus{}head}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{,} \PYG{n}{dropout}\PYG{p}{:} \PYG{n+nb}{float} \PYG{o}{=} \PYG{l+m+mf}{0.0}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n+nb}{super}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{p}{)}
+        \PYG{k}{assert} \PYG{n}{n\PYGZus{}embd} \PYG{o}{\PYGZpc{}} \PYG{n}{n\PYGZus{}head} \PYG{o}{==} \PYG{l+m+mi}{0}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{n\PYGZus{}head} \PYG{o}{=} \PYG{n}{n\PYGZus{}head}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{qkv} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{,} \PYG{l+m+mi}{3} \PYG{o}{*} \PYG{n}{n\PYGZus{}embd}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{proj} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{,} \PYG{n}{n\PYGZus{}embd}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{dropout} \PYG{o}{=} \PYG{n}{dropout}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{x}\PYG{p}{:} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor}\PYG{p}{,} \PYG{n}{attn\PYGZus{}mask}\PYG{p}{:} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor} \PYG{o}{|} \PYG{k+kc}{None} \PYG{o}{=} \PYG{k+kc}{None}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{B}\PYG{p}{,} \PYG{n}{T}\PYG{p}{,} \PYG{n}{C} \PYG{o}{=} \PYG{n}{x}\PYG{o}{.}\PYG{n}{shape}
+        \PYG{n}{q}\PYG{p}{,} \PYG{n}{k}\PYG{p}{,} \PYG{n}{v} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{qkv}\PYG{p}{(}\PYG{n}{x}\PYG{p}{)}\PYG{o}{.}\PYG{n}{split}\PYG{p}{(}\PYG{n}{C}\PYG{p}{,} \PYG{n}{dim}\PYG{o}{=}\PYG{l+m+mi}{2}\PYG{p}{)}
+        \PYG{n}{h} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{n\PYGZus{}head}
+        \PYG{n}{q} \PYG{o}{=} \PYG{n}{q}\PYG{o}{.}\PYG{n}{view}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{T}\PYG{p}{,} \PYG{n}{h}\PYG{p}{,} \PYG{n}{C} \PYG{o}{/}\PYG{o}{/} \PYG{n}{h}\PYG{p}{)}\PYG{o}{.}\PYG{n}{transpose}\PYG{p}{(}\PYG{l+m+mi}{1}\PYG{p}{,} \PYG{l+m+mi}{2}\PYG{p}{)}
+        \PYG{n}{k} \PYG{o}{=} \PYG{n}{k}\PYG{o}{.}\PYG{n}{view}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{T}\PYG{p}{,} \PYG{n}{h}\PYG{p}{,} \PYG{n}{C} \PYG{o}{/}\PYG{o}{/} \PYG{n}{h}\PYG{p}{)}\PYG{o}{.}\PYG{n}{transpose}\PYG{p}{(}\PYG{l+m+mi}{1}\PYG{p}{,} \PYG{l+m+mi}{2}\PYG{p}{)}
+        \PYG{n}{v} \PYG{o}{=} \PYG{n}{v}\PYG{o}{.}\PYG{n}{view}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{T}\PYG{p}{,} \PYG{n}{h}\PYG{p}{,} \PYG{n}{C} \PYG{o}{/}\PYG{o}{/} \PYG{n}{h}\PYG{p}{)}\PYG{o}{.}\PYG{n}{transpose}\PYG{p}{(}\PYG{l+m+mi}{1}\PYG{p}{,} \PYG{l+m+mi}{2}\PYG{p}{)}
+        \PYG{c+c1}{\PYGZsh{} attn\PYGZus{}mask: [B, 1, T, T] with True where allowed}
+        \PYG{n}{y} \PYG{o}{=} \PYG{n}{F}\PYG{o}{.}\PYG{n}{scaled\PYGZus{}dot\PYGZus{}product\PYGZus{}attention}\PYG{p}{(}
+            \PYG{n}{q}\PYG{p}{,} \PYG{n}{k}\PYG{p}{,} \PYG{n}{v}\PYG{p}{,}
+            \PYG{n}{attn\PYGZus{}mask}\PYG{o}{=}\PYG{n}{attn\PYGZus{}mask}\PYG{p}{,}
+            \PYG{n}{dropout\PYGZus{}p}\PYG{o}{=}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{dropout} \PYG{k}{if} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{training} \PYG{k}{else} \PYG{l+m+mf}{0.0}\PYG{p}{,}
+        \PYG{p}{)}
+        \PYG{n}{y} \PYG{o}{=} \PYG{n}{y}\PYG{o}{.}\PYG{n}{transpose}\PYG{p}{(}\PYG{l+m+mi}{1}\PYG{p}{,} \PYG{l+m+mi}{2}\PYG{p}{)}\PYG{o}{.}\PYG{n}{contiguous}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n}{view}\PYG{p}{(}\PYG{n}{B}\PYG{p}{,} \PYG{n}{T}\PYG{p}{,} \PYG{n}{C}\PYG{p}{)}
+        \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{proj}\PYG{p}{(}\PYG{n}{y}\PYG{p}{)}
+
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{Block}\PYG{p}{(}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{Module}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{n\PYGZus{}embd}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{,} \PYG{n}{n\PYGZus{}head}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n+nb}{super}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{ln1} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{LayerNorm}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{attn} \PYG{o}{=} \PYG{n}{CausalSelfAttention}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{,} \PYG{n}{n\PYGZus{}head}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{ln2} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{LayerNorm}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{mlp} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Sequential}\PYG{p}{(}
+            \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{,} \PYG{l+m+mi}{4} \PYG{o}{*} \PYG{n}{n\PYGZus{}embd}\PYG{p}{)}\PYG{p}{,}
+            \PYG{n}{nn}\PYG{o}{.}\PYG{n}{GELU}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,}
+            \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{l+m+mi}{4} \PYG{o}{*} \PYG{n}{n\PYGZus{}embd}\PYG{p}{,} \PYG{n}{n\PYGZus{}embd}\PYG{p}{)}\PYG{p}{,}
+        \PYG{p}{)}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{x}\PYG{p}{,} \PYG{n}{attn\PYGZus{}mask}\PYG{o}{=}\PYG{k+kc}{None}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{x} \PYG{o}{=} \PYG{n}{x} \PYG{o}{+} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{attn}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{ln1}\PYG{p}{(}\PYG{n}{x}\PYG{p}{)}\PYG{p}{,} \PYG{n}{attn\PYGZus{}mask}\PYG{o}{=}\PYG{n}{attn\PYGZus{}mask}\PYG{p}{)}
+        \PYG{n}{x} \PYG{o}{=} \PYG{n}{x} \PYG{o}{+} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{mlp}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{ln2}\PYG{p}{(}\PYG{n}{x}\PYG{p}{)}\PYG{p}{)}
+        \PYG{k}{return} \PYG{n}{x}
+
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{NanoDecisionGPT}\PYG{p}{(}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{Module}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{vocab}\PYG{p}{:} \PYG{n+nb}{int}\PYG{p}{,} \PYG{n}{n\PYGZus{}embd}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{256}\PYG{p}{,} \PYG{n}{n\PYGZus{}head}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{4}\PYG{p}{,} \PYG{n}{n\PYGZus{}layer}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{4}\PYG{p}{,} \PYG{n}{n\PYGZus{}positions}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{512}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n+nb}{super}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{tok} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Embedding}\PYG{p}{(}\PYG{n}{vocab}\PYG{p}{,} \PYG{n}{n\PYGZus{}embd}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{pos} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Embedding}\PYG{p}{(}\PYG{n}{n\PYGZus{}positions}\PYG{p}{,} \PYG{n}{n\PYGZus{}embd}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{blocks} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{ModuleList}\PYG{p}{(}\PYG{p}{[}\PYG{n}{Block}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{,} \PYG{n}{n\PYGZus{}head}\PYG{p}{)} \PYG{k}{for} \PYG{n}{\PYGZus{}} \PYG{o+ow}{in} \PYG{n+nb}{range}\PYG{p}{(}\PYG{n}{n\PYGZus{}layer}\PYG{p}{)}\PYG{p}{]}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{ln} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{LayerNorm}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{head} \PYG{o}{=} \PYG{n}{PointerHead}\PYG{p}{(}\PYG{n}{n\PYGZus{}embd}\PYG{p}{,} \PYG{n}{proj}\PYG{o}{=}\PYG{l+m+mi}{128}\PYG{p}{)}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{input\PYGZus{}ids}\PYG{p}{,} \PYG{n}{attn\PYGZus{}mask}\PYG{p}{,} \PYG{n}{option\PYGZus{}pos}\PYG{p}{,} \PYG{n}{decide\PYGZus{}pos}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{B}\PYG{p}{,} \PYG{n}{T} \PYG{o}{=} \PYG{n}{input\PYGZus{}ids}\PYG{o}{.}\PYG{n}{shape}
+        \PYG{n}{x} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{tok}\PYG{p}{(}\PYG{n}{input\PYGZus{}ids}\PYG{p}{)} \PYG{o}{+} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{pos}\PYG{p}{(}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{arange}\PYG{p}{(}\PYG{n}{T}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{input\PYGZus{}ids}\PYG{o}{.}\PYG{n}{device}\PYG{p}{)}\PYG{p}{)}
+        \PYG{k}{for} \PYG{n}{block} \PYG{o+ow}{in} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{blocks}\PYG{p}{:}
+            \PYG{n}{x} \PYG{o}{=} \PYG{n}{block}\PYG{p}{(}\PYG{n}{x}\PYG{p}{,} \PYG{n}{attn\PYGZus{}mask}\PYG{o}{=}\PYG{n}{attn\PYGZus{}mask}\PYG{p}{)}
+        \PYG{n}{x} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{ln}\PYG{p}{(}\PYG{n}{x}\PYG{p}{)}
+        \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{head}\PYG{p}{(}\PYG{n}{x}\PYG{p}{,} \PYG{n}{option\PYGZus{}pos}\PYG{p}{,} \PYG{n}{decide\PYGZus{}pos}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это и есть «decision model из nanoGPT»: мы сохранили GPT backbone, но убрали LM-head (\texttt{vocab} logits на каждый токен) и поставили pointer head на границы вариантов.
+
+\subsection*{Какая маска нужна nanoGPT}
+
+Если у вас один вопрос и варианты идут одной последовательностью после state, достаточно обычной causal mask. Если вариантов/вопросов несколько и их нельзя смешивать, используйте block-causal mask из главы 31:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{block\PYGZus{}causal\PYGZus{}mask}\PYG{p}{(}\PYG{n}{seg}\PYG{p}{:} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{Tensor}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} seg: [B, T], 0=prefix, 1..K=option branches, K+1=decision}
+    \PYG{n}{B}\PYG{p}{,} \PYG{n}{T} \PYG{o}{=} \PYG{n}{seg}\PYG{o}{.}\PYG{n}{shape}
+    \PYG{n}{causal} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tril}\PYG{p}{(}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{ones}\PYG{p}{(}\PYG{n}{T}\PYG{p}{,} \PYG{n}{T}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{bool}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{seg}\PYG{o}{.}\PYG{n}{device}\PYG{p}{)}\PYG{p}{)}
+    \PYG{n}{allow} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{)} \PYG{o}{|} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}\PYG{p}{)}
+    \PYG{c+c1}{\PYGZsh{} decision может смотреть на prefix и option branches; запрещаем option\PYGZhy{}\PYGZgt{}option cross\PYGZhy{}talk}
+    \PYG{c+c1}{\PYGZsh{} при необходимости уточните правило под вашу раскладку}
+    \PYG{n}{mask} \PYG{o}{=} \PYG{n}{causal}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{\PYGZam{}} \PYG{n}{allow}
+    \PYG{k}{return} \PYG{n}{mask}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+Для учебной версии допустимо начать с чисто causal mask и одним вопросом на запись. Когда переходите к нескольким вопросам в одном запросе, block mask становится обязательной.
+
+\section{Обучение на GPU}
+
+На доступной Tesla T4 можно прогнать реальный smoke-тест SmolLM2-135M. Смысл не в качестве, а в проверке цикла.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+python\PYG{+w}{ }\PYGZhy{}\PYG{+w}{ }\PYG{l+s}{\PYGZlt{}\PYGZlt{}\PYGZsq{}PY\PYGZsq{}}
+\PYG{l+s}{import torch}
+\PYG{l+s}{from transformers import AutoModelForCausalLM, AutoTokenizer}
+\PYG{l+s}{model\PYGZus{}id = \PYGZsq{}HuggingFaceTB/SmolLM2\PYGZhy{}135M\PYGZhy{}Instruct\PYGZsq{}}
+\PYG{l+s}{tok = AutoTokenizer.from\PYGZus{}pretrained(model\PYGZus{}id)}
+\PYG{l+s}{model = AutoModelForCausalLM.from\PYGZus{}pretrained(model\PYGZus{}id)}
+\PYG{l+s}{device = \PYGZsq{}cuda\PYGZsq{} if torch.cuda.is\PYGZus{}available() else \PYGZsq{}cpu\PYGZsq{}}
+\PYG{l+s}{model.to(device)}
+\PYG{l+s}{batch = tok([\PYGZsq{}STATE: refund requested\PYGZbs{}nOPTIONS:\PYGZbs{}n billing\PYGZlt{}opt\PYGZgt{}\PYGZbs{}n shipping\PYGZlt{}opt\PYGZgt{}\PYGZbs{}n\PYGZlt{}decide\PYGZgt{}\PYGZsq{}], return\PYGZus{}tensors=\PYGZsq{}pt\PYGZsq{}).to(device)}
+\PYG{l+s}{with torch.no\PYGZus{}grad():}
+\PYG{l+s}{    h = model.model(**batch).last\PYGZus{}hidden\PYGZus{}state}
+\PYG{l+s}{print(device, h.shape)}
+\PYG{l+s}{PY}
+\end{Verbatim}
+\end{kevcodebox}
+
+Что проверить по выводу:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{device} --- \texttt{cuda}, если вы хотите реальный GPU-прогон;
+\item
+  \texttt{h.shape} --- \texttt{{[}1,\ L,\ H{]}}, где \texttt{H} совпадает с hidden size модели;
+\item
+  память не растёт от повторных запусков.
+\end{itemize}
+
+Для nanoGPT smoke-тест ещё проще: он запускается на CPU и на GPU одинаково, только тензоры нужно перенести на \texttt{cuda}.
+
+\section{От учебной модели к Kev-пайплайну}
+
+Переход от SmolLM2/nanoGPT к Kev --- это не смена идеи, а усиление дисциплины.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Учебный шаг
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+В Kev
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+текстовые маркеры или добавленные токены & существующие специальные токены Qwen, без resize embeddings \\
+ручная сборка batch & \texttt{api.to\_record()}, \texttt{model.encode()}, \texttt{batch\_records()} \\
+обычная causal mask & packed block-causal mask или row-form \\
+своя training loop & \texttt{python\ -m\ kev.train} с resume, provenance, fixed eval \\
+logits в ноутбуке & \texttt{/v1/systemone} ответ с \texttt{noul/choice/score} \\
+\end{longtable}
+
+Если вы хотите довести SmolLM2 до рабочего сервиса, самый короткий путь --- не изобретать собственный формат, а привести данные к \texttt{state/questions/label} и обучать через \texttt{kev.train}, выбрав \texttt{-\/-base\ HuggingFaceTB/SmolLM2-135M-Instruct} (или другой совместимый causal base). Так вы получите чекпоинт, температуру, benchmark и HTTP API бесплатно.
+
+\section{Частые ошибки}
+
+\textbf{Ошибка 1: читают logits словаря вместо hidden states.} Для decision head нужен \texttt{last\_hidden\_state}, а не распределение по токенам.
+
+\textbf{Ошибка 2: теряют позицию \texttt{\textless{}opt\textgreater{}}.} Если маркер токенизировался в несколько токенов, берите позицию последнего токена маркера. Лучше проверять это assert-ом.
+
+\textbf{Ошибка 3: учат только head и ждут языкового чуда.} На маленьком синтетическом наборе это может работать. На реальном языке обычно нужен хотя бы LoRA на backbone.
+
+\textbf{Ошибка 4: смешивают training/serving рендер.} Один шаблон текста при обучении и другой при инференсе дают тихое падение качества.
+
+\textbf{Ошибка 5: сравнивают SmolLM2-135M с Kev-9B по accuracy без контекста.} Это разные классы моделей. Сравнивайте по задаче, latency, памяти и стоимости.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Загрузите \texttt{HuggingFaceTB/SmolLM2-135M-Instruct} и выведите \texttt{hidden\_size}, число слоёв и размер словаря. Сколько параметров у pointer head при \texttt{proj=256}?
+\item
+  Добавьте \texttt{\textless{}opt\textgreater{}} и \texttt{\textless{}decide\textgreater{}} как special tokens и проверьте, что их ID стабильны до и после токенизации примера.
+\item
+  Возьмите \texttt{NanoDecisionGPT} из главы и обучите его на синтетике из главы 24. Сравните loss с моделью, у которой нет позиционных эмбеддингей.
+\item
+  Обучите SmolLM2-135M дважды: только head и head+LoRA. Сравните accuracy и время эпохи на T4.
+\item
+  Сломайте пример намеренно: удалите sanitize/проверку маркеров и вставьте \texttt{\textless{}opt\textgreater{}} в user text. Как изменится \texttt{option\_pos}?
+\item
+  Измерьте latency одного запроса для SmolLM2-135M и SmolLM2-360M на CPU и на GPU. Запишите batch size, dtype и длину входа.
+\item
+  Переведите одну свою задачу из JSONL в формат Kev и прогоните \texttt{uv\ run\ python\ -m\ kev.train\ -\/-help}, чтобы сопоставить флаги с тем, что вы делали вручную.
+\end{enumerate}

@@ -1,0 +1,499 @@
+Сервер Kev отвечает на четыре маршрута, и все они укладываются в один контракт: вы присылаете \texttt{state} и словарь вопросов, получаете словарь ответов, счётчик токенов и задержку. Никакой генерации, никаких стримов и никаких побочных эффектов. Эта глава --- справочник по проводу: точные поля, формы ответов, заголовки, коды ошибок и порядок, в котором всё это собирается.
+
+Глава 13 объясняет, что происходит внутри сервера. Здесь --- что видит клиент. Если вы пишете интеграцию, вам нужны обе: первая отвечает на вопрос «почему медленно», вторая --- «что слать и что разбирать».
+
+\section{Четыре маршрута}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Маршрут
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Метод
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тело
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ответ
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда нужен
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{/v1/systemone} & POST & \texttt{state}, \texttt{questions} & ответы по вопросам & основной путь \\
+\texttt{/v1/systemone/permute} & POST & \texttt{request}, \texttt{question}, \texttt{n\_perm}, \texttt{seed} & прогоны по порядкам & демо и проверка устойчивости \\
+\texttt{/v1/systemone/separate} & POST & как у \texttt{/v1/systemone} & те же ответы, N проходов & сравнение packed и separate \\
+\texttt{/v1/models} & GET & --- & карточки моделей & health check и метаданные \\
+\end{longtable}
+
+\texttt{/v1/systemone} --- единственный маршрут, который нужен в продакшене. Остальные три --- диагностические: \texttt{permute} показывает разброс по порядку вариантов, \texttt{separate} --- совпадает ли ответ при изоляции вопросов, \texttt{models} --- какая модель, температура и кэш сейчас загружены.
+
+Все маршруты, начинающиеся с \texttt{/v1}, защищены одним и тем же middleware. CORS открыт на все origin: сервер рассчитан на локальный запуск и демо, а не на публичный интернет без прокси.
+
+\section{Заголовки, авторизация и request id}
+
+Если переменная \texttt{KEV\_API\_KEY} не задана, сервер открыт. Если задана, каждый запрос к \texttt{/v1/*} должен нести:
+
+\begin{kevcodebox}{HTTP}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{err}{A}\PYG{err}{u}\PYG{err}{t}\PYG{err}{h}\PYG{err}{o}\PYG{err}{r}\PYG{err}{i}\PYG{err}{z}\PYG{err}{a}\PYG{err}{t}\PYG{err}{i}\PYG{err}{o}\PYG{err}{n}\PYG{err}{:}\PYG{err}{ }\PYG{err}{B}\PYG{err}{e}\PYG{err}{a}\PYG{err}{r}\PYG{err}{e}\PYG{err}{r}\PYG{err}{ }\PYG{err}{\PYGZlt{}}\PYG{err}{K}\PYG{err}{E}\PYG{err}{V}\PYG{err}{\PYGZus{}}\PYG{err}{A}\PYG{err}{P}\PYG{err}{I}\PYG{err}{\PYGZus{}}\PYG{err}{K}\PYG{err}{E}\PYG{err}{Y}\PYG{err}{\PYGZgt{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Сравнение идёт через \texttt{hmac.compare\_digest}, то есть без утечки по времени. При неверном или отсутствующем ключе возвращается \texttt{401} с телом \texttt{\{"detail":\ "missing\ or\ invalid\ API\ key;\ send\ Authorization:\ Bearer\ \textless{}KEV\_API\_KEY\textgreater{}"\}} и заголовком \texttt{WWW-Authenticate:\ Bearer}.
+
+На каждый ответ сервер добавляет два заголовка:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Заголовок
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Значение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{x-typesafe-request-id} & ваш \texttt{x-typesafe-request-id}, если прислали, иначе сгенерированный hex \\
+\texttt{server-timing} & \texttt{app;dur=\textless{}миллисекунды\textgreater{}} --- время внутри процесса, включая очередь \\
+\end{longtable}
+
+\texttt{server-timing} и поле \texttt{latency\_ms} в теле --- разные числа. \texttt{latency\_ms} --- время модели в том батче, где выполнялся запрос, без ожидания в очереди. \texttt{server-timing} стартует в middleware до маршрута, поэтому включает и очередь, и разбор JSON. Если клиент видит задержку больше \texttt{latency\_ms}, разница --- это очередь и сеть.
+
+Request id полезен для логов: сервер его не использует для дедупликации, но возвращает, чтобы вы могли связать свой запрос с ответом. Если присылать один и тот же id при ретрае, сервер не заметит подмены и выполнит запрос заново.
+
+\section{\texttt{state}: строка, объект, массив}
+
+\texttt{state} принимает любой JSON: строку, число, объект, массив, \texttt{null}. Перед моделью он проходит через \texttt{api.render}, который превращает структуру в плоский текст с метками:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}ticket\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}I was charged twice.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}customer\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}plan\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}pro\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}since\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}2024\PYGZhy{}03\PYGZhy{}01\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}amount\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{129.99}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Is this about billing?\PYGZdq{}}\PYG{p}{\PYGZcb{}\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Модель увидит:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+ticket: I was charged twice.
+customer:
+  plan: pro
+  since: 2024\PYGZhy{}03\PYGZhy{}01
+amount: 129.99
+\end{Verbatim}
+\end{kevcodebox}
+
+Правила рендеринга описаны в главе 10: скаляры через \texttt{str}, массивы строками с \texttt{-}, вложенность с отступом в два пробела, пустые значения пропускаются. Порядок ключей --- порядок в JSON, а не алфавит.
+
+Строка и объект с одним полем дадут разный текст и разное число токенов. Если вам важна воспроизводимость, зафиксируйте форму state в схеме и не меняйте её между тренировкой и сервером.
+
+\section{Choice: запрос и ответ}
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Customer: my order arrived damaged. I want a refund.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}team\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team should handle this ticket?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Payments and refunds\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Delivery problems\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}access\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Login and account access\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}answers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}team\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.71}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.12}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.79}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}access\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.09}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}usage\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}input\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{64}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}output\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{18}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}latency\PYGZus{}ms\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{16.4}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{criteria} --- словарь от 1 до 255 вариантов (\texttt{MAX\_OPTIONS}). Ключ --- имя варианта, значение --- описание или \texttt{null}. В текст модели попадает \texttt{name:\ description}; если описание пустое, только \texttt{name}. \texttt{choice} --- ключ с максимальной вероятностью. \texttt{confidence} --- не максимум вероятности, а нормированное расстояние от равномерного распределения:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+confidence = (max(p) \PYGZhy{} 1/K) / (1 \PYGZhy{} 1/K)
+\end{Verbatim}
+\end{kevcodebox}
+
+Для трёх вариантов при \texttt{max(p)\ =\ 0.79} это \texttt{(0.79\ -\ 0.333)\ /\ 0.667\ ≈\ 0.686}, а не 0.79. Такая формула позволяет сравнивать уверенность при разном числе вариантов: случайное угадывание даёт 0, полная уверенность --- 1.
+
+Вероятности округлены до четырёх знаков. Сумма после округления может отличаться от единицы на сотые доли; TypeSafe допускает \texttt{\textbar{}sum\ -\ 1\textbar{}\ \textless{}\ 0.02}, и при 255 вариантах округление это гарантирует.
+
+\section{Noul}
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Is the customer angry?\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}false\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}calm\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}true\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}upset\PYGZdq{}}\PYG{p}{\PYGZcb{}\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{criteria} необязателен. Если он есть, описания подставляются к вариантам \texttt{no}/\texttt{yes}. Ответ:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.87}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{noul} --- это \texttt{p(true)}, а не максимум и не confidence. Единого порога «0.9» для Noul и Choice нет: у Choice confidence нормируется по числу вариантов, у Noul вы получаете сырую вероятность истины. Если вы ставите порог на Noul, калибруйте его отдельно.
+
+\section{Score}
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How urgent is this ticket?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}can wait\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}this week\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}today\PYGZdq{}}\PYG{p}{]}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{1.83}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}legend\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}can wait\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}this week\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}today\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.08}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.41}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.51}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.62}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{score} --- ожидаемый уровень \texttt{sum(i\ *\ p\_i)}, а не argmax. Это даёт дробное значение между уровнями: 1.83 означает «скорее today, но с заметной долей this week». \texttt{legend} связывает индексы с текстами. \texttt{confidence} --- приближение статистики TypeSafe «расстояние от модального уровня»: \texttt{1\ -\ E\textbar{}level\ -\ mode\textbar{}\ /\ (L\ -\ 1)}.
+
+Порядок \texttt{criteria} смысловой и не перемешивается. В отличие от Choice, где порядок вариантов --- это лишь порядок входа, здесь перестановка изменила бы смысл шкалы.
+
+\section{Несколько вопросов в одном запросе}
+
+\texttt{questions} --- словарь, а не массив. Ключ становится ключом ответа, порядок сохраняется. Один запрос может нести любое число вопросов; сервер сам решает, сколько строк прогнать за один проход.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}I was charged twice. Please fix this ASAP.\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Is this about billing?\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}tone\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}What is the tone?\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}calm\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}frustrated\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}angry\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{\PYGZcb{}\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}urgency\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How urgent?\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}can wait\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}this week\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}today\PYGZdq{}}\PYG{p}{]\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ содержит все три ключа в том же порядке, с формой, зависящей от типа. Это главное преимущество контракта: один state, один префилл, несколько решений. Но вопросы не должны противоречить друг другу: изоляция гарантирует, что они не влияют на внимание, а не что ответы согласованы логически.
+
+\section{Лимиты и ошибки}
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Что & Лимит & Где срабатывает \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Вариантов в Choice или Score & 255 & валидация pydantic \\
+Вопросов в запросе & не ограничено & --- \\
+State & 8 192 токена & \texttt{encode} \\
+Ветка «state + вопрос» & 8 192 токена & \texttt{encode} \\
+Packed-запись & 16 384 токена & выбор формы, потом проход \\
+\texttt{n\_perm} & 1..64 & валидация \texttt{/permute} \\
+\end{longtable}
+
+Ошибки:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Код
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Тело
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+401 & нет или неверный bearer & \texttt{detail} про ключ \\
+422 & pydantic: пустой \texttt{questions}, 0 или 256 вариантов, \texttt{n\_perm} вне диапазона & стандартный FastAPI \texttt{detail} \\
+422 & контекст: state или ветка длиннее лимита & \texttt{detail} с сообщением \texttt{encode} \\
+422 & \texttt{/permute} с несуществующим или не-Choice вопросом & \texttt{detail} \\
+503 & сервер останавливается & \texttt{detail} \\
+500 & непойманная ошибка внутри прохода & без гарантированной формы \\
+\end{longtable}
+
+422 --- самый частый код. Он означает «запрос не дошёл до модели или не поместился». Логируйте \texttt{detail}: там написано, какой именно лимит превышен. Не ретрайте 422 без изменения запроса.
+
+\section{\texttt{permute} и \texttt{separate}}
+
+\texttt{/v1/systemone/permute} принимает целый запрос, имя одного Choice-вопроса и число порядков. Он прогоняет вопрос \texttt{n\_perm} раз, каждый раз с новым порядком вариантов, и возвращает:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}runs\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}
+\PYG{+w}{    }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}order\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}access\PYGZdq{}}\PYG{p}{],}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.12}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.79}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}access\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.09}\PYG{p}{\PYGZcb{},}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}latency\PYGZus{}ms\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{16.1}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{],}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}argmax\PYGZus{}stable\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{true}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}spread\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.03}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.04}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}access\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.02}\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Первый прогон идёт в исходном порядке, остальные перемешиваются с \texttt{seed} (по умолчанию 0). \texttt{spread} --- разница между максимумом и минимумом вероятности по прогонам для каждого ключа. \texttt{argmax\_stable} --- совпал ли выбор во всех прогонах. Это готовый инструмент для упражнения 1 из главы 7.
+
+\texttt{/v1/systemone/separate} принимает обычный запрос и выполняет каждый вопрос отдельным проходом. Ответ имеет ту же форму, что \texttt{/v1/systemone}, но \texttt{usage} и \texttt{latency\_ms} суммируются по проходам. Сравнение \texttt{separate} с обычным ответом показывает, влияет ли присутствие соседних вопросов: на исправной изоляции вероятности совпадают в пределах fp-шума.
+
+\section{\texttt{/v1/models}}
+
+\texttt{GET\ /v1/models} возвращает две карточки --- \texttt{kev-latest} и \texttt{jev-latest} --- с одинаковым содержимым. Второе имя существует потому, что это модель по умолчанию в TypeSafe SDK: клиент без настройки всё равно попадает в Kev.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}models\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}name\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}description\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Kev pointer head on Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base, serving jaredpalmer/kev\PYGZhy{}4b at temperature 0.94\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}release\PYGZus{}date\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}2026\PYGZhy{}11\PYGZhy{}02\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}run\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}jaredpalmer/kev\PYGZhy{}4b\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}base\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}lora\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{16}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}device\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}cuda\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}backend\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}torch\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}dtype\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}bfloat16\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}temperature\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.94}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}cuda\PYGZus{}graphs\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}captured\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{6}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}kept\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{6}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}pending\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}failed\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}prefix\PYGZus{}cache\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}size\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{4}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}min\PYGZus{}state\PYGZus{}tokens\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}hits\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{12}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}misses\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{3}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}cached\PYGZus{}states\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{4}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}batches\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}count\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{9}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}requests\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{15}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}queued\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}]}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это одновременно health check и телеметрия. \texttt{hits}/\texttt{misses} показывают, работает ли prefix cache на вашем трафике. \texttt{queued} --- длина очереди в момент запроса. \texttt{temperature} --- та, с которой реально считается модель (из \texttt{head.pt} или переопределённая \texttt{KEV\_TEMPERATURE}).
+
+\section{Идемпотентность, таймауты, ретраи}
+
+\texttt{POST\ /v1/systemone} --- чистая функция от \texttt{(state,\ questions,\ model,\ temperature,\ date\_facts)}. При одинаковом входе и одинаковой температуре ответ детерминирован с точностью до fp-шума батча. Это значит, что ретрай безопасен: побочных эффектов нет.
+
+Но есть три оговорки. Первая: \texttt{latency\_ms} и \texttt{usage.output\_tokens} могут отличаться между попытками. Вторая: \texttt{/permute} детерминирован только при одинаковом \texttt{seed}. Третья: если вы включили \texttt{KEV\_DATE\_FACTS=1}, preprocessing меняет state, и ретрай должен идти на тот же сервер с той же настройкой.
+
+Таймаутов на стороне сервера нет: запрос ждёт в очереди столько, сколько нужно. Клиенту стоит ставить read timeout с запасом на худший батч. Для 27B на H200 с длинным state это сотни миллисекунд, для 0.8B --- десятки. Если таймаут срабатывает, вы не знаете, был ли запрос выполнен; поскольку операция чистая, повтор безопасен, но может удвоить нагрузку.
+
+Ретраить имеет смысл 500 и 503, не имеет --- 401 и 422. Для 429 (если появится прокси-лимит) --- экспоненциальная задержка с джиттером.
+
+\section{Клиент с нуля}
+
+Минимальный клиент на \texttt{httpx} без SDK:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{httpx}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{decide}\PYG{p}{(}\PYG{n}{state}\PYG{p}{,} \PYG{n}{questions}\PYG{p}{,} \PYG{n}{base}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{key}\PYG{o}{=}\PYG{k+kc}{None}\PYG{p}{,} \PYG{n}{timeout}\PYG{o}{=}\PYG{l+m+mf}{30.0}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{headers} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{authorization}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Bearer }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{key}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}} \PYG{k}{if} \PYG{n}{key} \PYG{k}{else} \PYG{p}{\PYGZob{}}\PYG{p}{\PYGZcb{}}
+    \PYG{n}{r} \PYG{o}{=} \PYG{n}{httpx}\PYG{o}{.}\PYG{n}{post}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{base}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{/v1/systemone}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                   \PYG{n}{json}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{state}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{model}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{questions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{questions}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+                   \PYG{n}{headers}\PYG{o}{=}\PYG{n}{headers}\PYG{p}{,} \PYG{n}{timeout}\PYG{o}{=}\PYG{n}{timeout}\PYG{p}{)}
+    \PYG{n}{r}\PYG{o}{.}\PYG{n}{raise\PYGZus{}for\PYGZus{}status}\PYG{p}{(}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{r}\PYG{o}{.}\PYG{n}{json}\PYG{p}{(}\PYG{p}{)}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answers}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{r}\PYG{o}{.}\PYG{n}{headers}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{x\PYGZhy{}typesafe\PYGZhy{}request\PYGZhy{}id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+
+\PYG{n}{answers}\PYG{p}{,} \PYG{n}{rid} \PYG{o}{=} \PYG{n}{decide}\PYG{p}{(}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I was charged twice. Please fix this ASAP.}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instructions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is this about billing?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{answers}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{rid}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Три вещи, которые легко забыть в самодельном клиенте: \texttt{raise\_for\_status} до разбора JSON; заголовок \texttt{authorization} только когда ключ задан; таймаут больше худшей задержки модели. Четвёртая --- не парсить \texttt{answers} как однородный словарь: форма зависит от \texttt{type} вопроса.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{model} в теле --- это эхо, а не выбор модели. Сервер загрузил один чекпоинт при старте; поле \texttt{model} просто возвращается в ответе. Если клиент присылает \texttt{model="kev-9b"}, а сервер обслуживает 4B, вы получите ответ 4B с именем 9B в теле. Проверяйте \texttt{/v1/models}, а не доверяйте эху.
+\end{kevcallout}
+
+\section{Почему вероятности округлены до четырёх знаков}
+
+\texttt{round\_prob} округляет каждую вероятность до четырёх знаков. Это не косметика: JSON с \texttt{0.123456789} раздувает ответ, а при 255 вариантах сумма округлённых чисел может уехать от единицы. Четыре знака дают худшую ошибку \texttt{255\ ×\ 0.00005\ =\ 0.01275}, что укладывается в допуск TypeSafe \texttt{\textbar{}sum\ -\ 1\textbar{}\ \textless{}\ 0.02}.
+
+Практическое следствие: не сравнивайте вероятности на точное равенство. Порог \texttt{if\ p\ \textgreater{}\ 0.9} на округлённом значении может сработать иначе, чем на сыром. Если решение стоит денег, сравнивайте с запасом или работайте с \texttt{confidence}, которая тоже округлена, но нормирована.
+
+Второе следствие: \texttt{usage.output\_tokens} считается по сериализованному JSON ответа, а не по числу вариантов. Чем длиннее имена ключей, тем больше «выходных» токенов, хотя генерации нет. Это биллинг-оценка, а не мера работы модели.
+
+\section{Совместимость и версионирование}
+
+Kev реализует контракт System One TypeSafe, поэтому официальный SDK работает без изменений. Но совместимость имеет границы.
+
+\texttt{SystemOneRequest} --- pydantic-модель с полями \texttt{state}, \texttt{model}, \texttt{questions}. Лишние поля по умолчанию игнорируются, а не отклоняются. Это удобно для эволюции схемы, но опасно: опечатка в имени поля не даст 422, а просто потеряется. Проверяйте, что важные поля действительно дошли, по ответу или по \texttt{usage}.
+
+\texttt{model} --- свободная строка. Сервер не сверяет её со списком; \texttt{/v1/models} перечисляет имена, которые он готов обслуживать, но запрос с другим именем всё равно выполнится на загруженном чекпоинте. Не используйте \texttt{model} как переключатель.
+
+Версии API в пути нет: \texttt{/v1} --- это и версия контракта, и пространство маршрутов. Если Kev добавит несовместимое поле, это будет новый маршрут или новая мажорная версия, а не тихое изменение \texttt{/v1/systemone}. Пока контракт стабилен, но полагаться на это в продакшене стоит только с закреплённым образом сервера.
+
+Для интеграции фиксируйте три вещи: версию Kev (коммит или тег образа), имя чекпоинта и температуру. Без этого «модель вчера отвечала иначе» --- не баг, а невоспроизводимость.
+
+\section{Чек-лист интеграции}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Проверьте \texttt{/v1/models}: имя, база, температура, backend, dtype.
+\item
+  Зафиксируйте форму \texttt{state} и не меняйте её между тренировкой и сервером.
+\item
+  Для каждого вопроса выберите тип и порог отдельно; не переносите порог Choice на Noul.
+\item
+  Обработайте 401, 422, 503 и таймаут разными ветками.
+\item
+  Логируйте \texttt{x-typesafe-request-id}, \texttt{latency\_ms} и \texttt{server-timing}.
+\item
+  Добавьте health check на \texttt{/v1/models} с таймаутом меньше, чем у основного запроса.
+\item
+  Прогоните \texttt{/permute} на своих вопросах и запишите \texttt{spread} как базовую линию.
+\item
+  Перед релизом сравните ответы на фиксированном наборе state с предыдущей версией.
+\end{enumerate}
+
+\section{\texttt{curl}: один запрос целиком}
+
+Проверка без Python и SDK:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:8009/v1/systemone\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}content\PYGZhy{}type: application/json\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}H\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}authorization: Bearer local\PYGZsq{}}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}d\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}\PYGZob{}}
+\PYG{l+s+s1}{    \PYGZdq{}state\PYGZdq{}: \PYGZdq{}I was charged twice. Please fix this ASAP.\PYGZdq{},}
+\PYG{l+s+s1}{    \PYGZdq{}questions\PYGZdq{}: \PYGZob{}}
+\PYG{l+s+s1}{      \PYGZdq{}billing\PYGZdq{}: \PYGZob{}\PYGZdq{}type\PYGZdq{}: \PYGZdq{}noul\PYGZdq{}, \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}Is this about billing?\PYGZdq{}\PYGZcb{},}
+\PYG{l+s+s1}{      \PYGZdq{}tone\PYGZdq{}: \PYGZob{}\PYGZdq{}type\PYGZdq{}: \PYGZdq{}choice\PYGZdq{}, \PYGZdq{}instructions\PYGZdq{}: \PYGZdq{}What is the tone?\PYGZdq{},}
+\PYG{l+s+s1}{               \PYGZdq{}criteria\PYGZdq{}: \PYGZob{}\PYGZdq{}calm\PYGZdq{}: null, \PYGZdq{}frustrated\PYGZdq{}: null, \PYGZdq{}angry\PYGZdq{}: null\PYGZcb{}\PYGZcb{}}
+\PYG{l+s+s1}{    \PYGZcb{}}
+\PYG{l+s+s1}{  \PYGZcb{}\PYGZsq{}}\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+\end{Verbatim}
+\end{kevcodebox}
+
+Если \texttt{KEV\_API\_KEY} не задан, строку \texttt{authorization} можно убрать. Ответ придёт с заголовками \texttt{x-typesafe-request-id} и \texttt{server-timing}; \texttt{curl\ -i} покажет их вместе с телом. Для ошибки добавьте \texttt{-i}, чтобы увидеть код, а не только \texttt{detail}.
+
+\section{Разбор 422}
+
+Сообщения \texttt{encode} стоит читать буквально, они указывают на конкретный лимит:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Сообщение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{state\ exceeds\ 8192\ tokens:\ N} & state длиннее серверного лимита & сократить state или поднять лимит в коде \\
+\texttt{branch\ too\ long:\ N\ tokens\ with\ a\ S-token\ state\ (row\ limit\ M)} & state + вопрос не помещаются в строку & сократить state или число/длину вариантов \\
+\texttt{criteria\ must\ have\ 1..255\ options} & пустой или слишком длинный список & проверить генерацию вариантов \\
+\texttt{question\ must\ be\ an\ existing\ choice\ question} & \texttt{/permute} с Noul, Score или опечаткой в имени & исправить имя или тип \\
+\end{longtable}
+
+Первое сообщение относится к state, второе --- к ветке. Это разные бюджеты: длинный state может поместиться сам по себе, но оставить слишком мало места вопросу. \texttt{max\_branch} в \texttt{encode} считается как \texttt{max\_branch\ -\ len(S)}, поэтому каждая тысяча токенов state отнимает тысячу у вопроса.
+
+Если 422 приходит на коротком тексте, почти всегда виноваты варианты: 255 длинных описаний дают ветку в тысячи токенов. Проверьте \texttt{len(encode(...))} локально, а не гадайте по числу слов.
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{/v1/systemone} --- основной маршрут; \texttt{permute}, \texttt{separate} и \texttt{models} --- диагностика.
+\item
+  Авторизация включается \texttt{KEV\_API\_KEY} и действует на все \texttt{/v1/*}.
+\item
+  \texttt{x-typesafe-request-id} возвращается всегда; \texttt{server-timing} включает очередь, \texttt{latency\_ms} --- нет.
+\item
+  \texttt{state} --- любой JSON; \texttt{render} превращает его в текст с метками.
+\item
+  Choice отдаёт \texttt{choice}, \texttt{confidence}, \texttt{probabilities}; Noul --- \texttt{p(true)}; Score --- ожидаемый уровень и \texttt{legend}.
+\item
+  Confidence у Choice нормирован по числу вариантов, у Noul --- сырая вероятность; сравнивать пороги между типами нельзя.
+\item
+  422 --- ошибка запроса или контекста, 401 --- авторизации, 503 --- остановки; ретраить стоит только 500/503.
+\item
+  \texttt{model} в теле --- эхо; реальная модель одна на процесс.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Отправьте один и тот же state как строку и как объект с одним полем. Сравните \texttt{usage.input\_tokens} и ответ. Объясните разницу.
+\item
+  Сделайте Choice с тремя вариантами и посчитайте \texttt{confidence} вручную по формуле из 17.4. Совпадает ли с ответом?
+\item
+  Отправьте Noul с \texttt{criteria} и без. Меняется ли \texttt{noul}? Как описания влияют на вероятность?
+\item
+  Соберите запрос с шестью вопросами разных типов и проверьте, что все ключи вернулись в том же порядке.
+\item
+  Превысьте лимит state на одном токене. Какой код и какое сообщение вы получите? Что изменится, если убрать \texttt{strict}?
+\item
+  Прогоните \texttt{/permute} с \texttt{n\_perm=8} и \texttt{seed=0}, затем с \texttt{seed=1}. Сравните \texttt{spread} и \texttt{argmax\_stable}.
+\item
+  Сравните \texttt{/v1/systemone} и \texttt{/v1/systemone/separate} на четырёх вопросах. Насколько отличаются вероятности и \texttt{latency\_ms}?
+\item
+  Напишите клиент с ретраем на 503 и проверьте его на остановленном сервере. Сколько попыток он сделает и с какой задержкой?
+\end{enumerate}

@@ -1,0 +1,337 @@
+В поддержку приходит одно письмо:
+
+\begin{quote}
+Здравствуйте. Кроссовки пришли на две недели позже и не того размера. Кроме того, я вижу два списания с карты. Что вы собираетесь с этим делать?
+\end{quote}
+
+Нужно принять пять решений: какой команде отдать обращение, хотят ли вернуть товар, чего именно хочет клиент, насколько он раздражён и нужен ли срочно человек. Каждое решение --- выбор из нескольких заранее известных вариантов. Можно отвечать текстом, а можно попросить модель назвать вариант и вероятность. Второй способ и есть работа \textbf{decision model}.
+
+\begin{kevcallout}{Определение}{accent}
+Decision model --- это модель, которая получает \emph{state} (текст или JSON), набор \emph{типизированных вопросов} и для каждого вопроса возвращает распределение вероятностей над предложенными вариантами. Она не пишет ответ и не вызывает инструменты. Она читает вход, оценивает варианты и возвращает типизированный результат.
+\end{kevcallout}
+
+Три свойства отделяют её от обычной языковой модели:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Варианты ответа --- часть входа.} Не фиксированные классы, выученные при обучении, а список, который вы передали в запросе. Один и тот же чекпоинт может выбирать банковский интент, тональность письма и шахматный ход.
+\item
+  \textbf{Один prefill, без декодирования.} Модель проходит по state и вариантам вопроса один раз и сразу получает логиты для каждого варианта. Нет цикла «сгенерировал токен --- снова forward --- ещё токен».
+\item
+  \textbf{Ответ типизирован.} Вместо текста, который надо разбирать регуляркой, приходит \texttt{choice}, \texttt{noul} или \texttt{score} с вероятностями и уверенностью.
+\end{enumerate}
+
+Jev от TypeSafe --- коммерческий представитель этого класса. Kev --- открытая реализация той же идеи на Qwen3.5 и Qwen3.8. Дальше в книге мы разберём, как Kev устроен внутри, но начнём с общего контракта: он одинаков у Jev, Kev и других decision-моделей, которые сегодня можно запустить локально.
+
+\section{Генерация, извлечение и решение}
+
+Слова «классификация», «извлечение» и «decision model» часто используют как синонимы. Это не так, и разница определяет, какие задачи вообще имеет смысл решать моделью.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Задача
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что на входе
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что на выходе
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как получается ответ
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Генерация & инструкция и контекст & свободный текст & авторегрессивно, токен за токеном \\
+Извлечение & текст и схема полей & значения полей & генерация или классификация по спанам \\
+Классификация & текст & один из фиксированных классов & обученный классификатор \\
+\textbf{Decision model} & state, вопросы, варианты & распределение по вариантам каждого вопроса & один prefill и pointer readout \\
+\end{longtable}
+
+Классификатор --- частный случай decision model: набор классов фиксирован, и запрос не может его изменить. Decision model снимает это ограничение. Список вариантов приходит вместе с вопросом, поэтому его можно менять от запроса к запросу без переобучения. Это не означает, что модель одинаково хорошо отвечает на любые варианты: качество зависит от того, насколько похожие вопросы она видела при обучении и насколько хорошо описаны варианты. Но сам интерфейс больше не привязан к жёсткой таксономии.
+
+Вот тот же запрос на Python. Мы спрашиваем три вещи об одном письме: команду, нужен ли возврат и насколько всё срочно.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typesafe\PYGZus{}sdk}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Choice}\PYG{p}{,} \PYG{n}{Noul}\PYG{p}{,} \PYG{n}{Score}\PYG{p}{,} \PYG{n}{TypeSafeClient}
+
+\PYG{n}{client} \PYG{o}{=} \PYG{n}{TypeSafeClient}\PYG{p}{(}
+    \PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+\PYG{p}{)}
+
+\PYG{n}{response} \PYG{o}{=} \PYG{n}{client}\PYG{o}{.}\PYG{n}{system\PYGZus{}one}\PYG{p}{(}
+    \PYG{n}{state}\PYG{o}{=}\PYG{p}{(}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Shoes arrived two weeks late and in the wrong size. }\PYG{l+s+s2}{\PYGZdq{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I also see two charges on my card.}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{p}{)}\PYG{p}{,}
+    \PYG{n}{questions}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Choice}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Which team should handle this message?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Charges, invoices, refunds and payment problems}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{returns}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Exchanges, wrong items and damaged goods}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{technical}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{App errors, integrations and account access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Noul}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is the customer explicitly asking for a refund?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Score}\PYG{p}{(}
+            \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{How urgently should a human respond?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+            \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Routine}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Soon}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Immediate}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+        \PYG{p}{)}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{p}{)}
+
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{route}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{probabilities}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{nouls}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{noul}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{response}\PYG{o}{.}\PYG{n}{scores}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{score}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ответ содержит по одному объекту на вопрос. Форма зависит от типа вопроса:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}answers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}route\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.91}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}returns\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.07}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}technical\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.02}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.87}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}refund\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.63}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}urgency\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{2.1}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}legend\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Routine\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Soon\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Immediate\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}probabilities\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.14}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}1\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.39}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}2\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.47}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}confidence\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.21}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Числа здесь условные: они показывают форму ответа, а не результат конкретной модели. Важно другое --- вызывающему коду не нужно угадывать, что модель «имела в виду». Он получает ключи, которые сам передал, и распределение, которое можно сравнить с порогом.
+
+\section{Один проход вместо цикла}
+
+Обычная языковая модель генерирует ответ авторегрессивно. На каждом шаге она делает forward по всей уже написанной последовательности, выбирает следующий токен, добавляет его и повторяет. Если ответ --- десять токенов, это десять forward-проходов; если двести, двести. Время и стоимость растут вместе с длиной ответа, а вместе с ними растёт и вероятность, что модель уйдёт не туда.
+
+Decision model устроена иначе. State, инструкция и все варианты ответа подаются в одном проходе. Для каждого варианта берётся скрытое состояние на границе варианта (в Kev --- на токене \texttt{\textless{}/opt\textgreater{}}), а для вопроса --- состояние на токене \texttt{\textless{}decide\textgreater{}}. Небольшая голова считает скалярное произведение этих состояний и получает логиты. Softmax превращает логиты в вероятности. Никакого цикла нет.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state ──► encoder ──┬──► question 1 ──► option states ──► pointer head ──► softmax ──► p(option)
+                    ├──► question 2 ──► option states ──► pointer head ──► softmax ──► p(option)
+                    └──► question 3 ──► option states ──► pointer head ──► softmax ──► p(option)
+\end{Verbatim}
+\end{kevcodebox}
+
+У этого есть три практических следствия.
+
+\textbf{Стоимость зависит от входа, а не от длины ответа.} Чем длиннее state и чем больше вариантов, тем дороже запрос. Но добавление ещё одного вопроса не запускает генерацию и обычно стоит меньше, чем отдельный вызов модели.
+
+\textbf{State можно посчитать один раз.} В Kev вопросы изолированы: каждый видит state и только свою инструкцию с вариантами. На гибридных моделях Qwen3.5/3.8, где есть рекуррентные DeltaNet-слои, каждый вопрос идёт отдельной строкой, но state и его кэш переиспользуются. На чисто attention-моделях тот же результат даёт упакованная последовательность с блочно-каузальной маской. Это детали главы 5; на уровне контракта важно, что вопросы не переписывают друг друга.
+
+\textbf{Ответ детерминирован по построению.} Мы не сэмплируем токены. \texttt{argmax} по распределению стабилен, а вероятности можно сравнивать между запросами (при фиксированных весах, входе и реализации). Если нужен случайный выбор, например в игре, его делает вызывающий код по этим вероятностям. Это гораздо проще контролировать, чем температуру генератора.
+
+\section{Контракт System One}
+
+Все модели этого класса в книге говорят на одном языке --- \textbf{System One}. Запрос состоит из двух частей:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{state} --- что мы оцениваем. Строка, объект или массив. Если это объект, имена полей становятся частью текста, который видит модель.
+\item
+  \texttt{questions} --- словарь именованных вопросов. Имя вопроса --- ваш ключ в ответе; оно не обязано быть осмысленным для модели, но удобно для кода.
+\end{itemize}
+
+У вопроса есть \texttt{type}, \texttt{instructions} и \texttt{criteria}. Поддерживаются три типа.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+\texttt{criteria}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ответ
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Типичное применение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{noul} & необязательные описания \texttt{true} и \texttt{false} & вероятность \texttt{true} & да/нет, флаг, проверка условия \\
+\texttt{choice} & словарь «ключ варианта → описание» & выбранный ключ, вероятности, confidence & маршрутизация, тема, категория \\
+\texttt{score} & упорядоченный список уровней & ожидаемый уровень, вероятности, confidence & срочность, тон, качество, рейтинг \\
+\end{longtable}
+
+У \texttt{choice} и \texttt{score} есть \texttt{confidence} --- мера того, насколько распределение сконцентрировано на одном ответе. Это \textbf{не} вероятность того, что ответ правильный. Модель может быть уверена и ошибаться. Разница между уверенностью и калибровкой --- тема главы 4; запомните главное: \texttt{confidence} описывает форму распределения, а не качество решения.
+
+\begin{kevcallout}{Под капотом}{accent}
+\texttt{noul} --- это \texttt{choice} с двумя вариантами, \texttt{false} и \texttt{true}; ответ \texttt{noul} --- вероятность \texttt{true}. \texttt{score} --- это \texttt{choice} с упорядоченными уровнями; ответ \texttt{score} --- математическое ожидание номера уровня. Все три типа сводятся к одному примитиву: pointer head оценивает варианты, softmax нормирует их в распределение.
+\end{kevcallout}
+
+Ключи вариантов --- часть контракта. Если вы передали \texttt{billing}, \texttt{returns} и \texttt{technical}, ответ придет с этими же ключами. Это удобно для кода, но накладывает требование: ключи должны быть уникальными и стабильными, а описания --- достаточно различимыми. Два варианта с почти одинаковым описанием дадут почти одинаковые вероятности, и модель будет выбирать между ними почти случайно.
+
+\section{Что это даёт на практике}
+
+\textbf{Нет парсинга свободного текста.} Не нужно писать «если модель ответила \texttt{Billing}, но с большой буквы, а если \texttt{billing.} с точкой». Ответ уже структурирован, а недопустимый вариант невозможен по построению: модель выбирает только из переданных ключей. Проверять ответ всё равно стоит --- например, что ключ существует и что сумма вероятностей близка к единице, --- но это дешёвая валидация схемы, а не восстановление смысла.
+
+\textbf{Порог автоматизации.} Вероятность позволяет отделить решения, которые можно выполнить автоматически, от тех, что надо отдать человеку. Например: если \texttt{p(billing)\ \textgreater{}\ 0.9}, маршрутизировать; если \texttt{0.6\ \textless{}\ p\ \textless{}\ 0.9}, показать оператору два варианта; если \texttt{p\ \textless{}\ 0.6}, спросить. Это работает только после калибровки на ваших данных, но сама возможность заложена в контракт.
+
+\textbf{Много вопросов об одном state.} Один и тот же текст можно оценить по пяти шкалам за один запрос. В обычной генерации это был бы один длинный ответ или пять отдельных вызовов. Здесь вопросы изолированы, и добавление нового вопроса не должно менять ответы на остальные. Оговорка: варианты внутри одного вопроса всё ещё влияют друг на друга, а порядок вариантов может влиять на вероятности. Это ограничение мы разберём в главе 7.
+
+\textbf{Локальность и приватность.} Небольшие decision-модели помещаются на ноутбук. Kev-0.8B в Ollama занимает меньше гигабайта в квантованном виде, Kev-4B --- несколько гигабайт. Если данные не должны покидать периметр, это важнее нескольких процентных пунктов точности.
+
+\textbf{Предсказуемая задержка.} Нет декодирования, нет роста времени от длины ответа. Для интерактивных сценариев --- маршрутизации запросов, модерации, игрового цикла --- это часто важнее, чем способность написать красивый абзац.
+
+\section{Где заканчиваются возможности}
+
+Decision model --- не замена агенту и не универсальный классификатор. Она хорошо работает, когда выполнены четыре условия:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  допустимые ответы можно перечислить заранее;
+\item
+  нужное свидетельство есть в state;
+\item
+  решение не требует поиска, вычислений или нескольких шагов рассуждения;
+\item
+  качество можно измерить на размеченных примерах.
+\end{enumerate}
+
+Если хотя бы одно условие не выполняется, скорее всего, нужна другая архитектура.
+
+\begin{longtable}[]{@{}ll@{}}
+\toprule\noalign{}
+Подходит & Не подходит \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+маршрутизация тикетов и запросов & написать ответ клиенту \\
+модерация контента по политике & доказать теорему \\
+извлечение поля как выбор из значений & найти факт в интернете \\
+оценка риска по документу & спланировать многошаговую задачу \\
+выбор хода из легальных ходов & играть в игру без генератора ходов \\
+проверка tool call перед выполнением & выполнить tool call \\
+ранжирование вариантов & придумать новые варианты \\
+\end{longtable}
+
+Последняя строка важна: модель выбирает \textbf{из того, что вы дали}. Если правильного варианта нет в списке, лучший ответ может быть «none of the above» --- и это надо явно добавить в критерии. В Kev для этого есть отдельная поддержка none-вариантов при обучении, но контракт не добавляет их автоматически. Думать о полноте списка --- работа вызывающего кода.
+
+\begin{kevcallout}{Ловушка}{trap}
+«Модель уверена» не значит «модель права». В отчётах Kev уверенность на уровне 0.9 и выше встречается и у неправильных ответов, особенно вне обучающего распределения. Порог автоматизации надо выбирать по валидационной выборке с учётом цены ложного решения, а не по красивому числу \texttt{confidence}.
+\end{kevcallout}
+
+\section{Kev, Jev и остальные}
+
+\textbf{Jev} --- hosted-модель TypeSafe, с которой начался этот класс. \textbf{Kev} --- открытая реализация: семейство 0.8B / 4B / 9B / 27B на Qwen3.5 и Qwen3.8. У 0.8B--9B это LoRA-адаптер и pointer head; 27B обучен full-weight. Текста модель не генерирует. \textbf{System One} --- контракт, который позволяет заменить один чекпоинт на другой, не переписывая вызывающий код.
+
+К декабрю 2026 года decision-модели перестали быть одним вендором. В каталоге Ollama --- отдельная категория \texttt{decision} и четырнадцать моделей от разных команд. Все они отвечают на \texttt{/v1/systemone}, поэтому примеры из этой книги переносятся: достаточно поменять \texttt{base\_url} и имя модели.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1667}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1667}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1667}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1667}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1667}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1667}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вендор
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+База
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Размеры
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вход
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Лицензия
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Jev & TypeSafe & закрытая & hosted & текст & коммерческая \\
+\textbf{Kev} & Jared Palmer & Qwen3.5 / Qwen3.8 & 0.8B--27B & текст & Apache-2.0 \\
+Tev1 & Together AI & Qwen3.5 & 0.8B, 4B & текст & Apache-2.0, рецепты MIT \\
+Nimble / Nimble v3 & Bespoke Labs & Qwen3.5-9B & 9B & текст & Apache-2.0 \\
+Clef / Clef Flash & Cloudflare & Qwen3.8-27B / Qwen3.5-9B & 27B, 9B & текст, изображения & Apache-2.0 \\
+d3 & vLLM Semantic Router & Qwen3.5 & 2B--27B & текст, изображения & Apache-2.0 \\
+pplx-decider / Flash & Perplexity & Qwen3.8-27B / Qwen3.5-4B & 27B, 4B & текст, изображения & Apache-2.0 \\
+d1 / d1-omni & Liquid AI & LFM2.5 & 3B, 0.6B & текст, изображения, аудио & LFM Open License \\
+autotrust-jev & AutoTrust & не раскрыта & 9B, 35B & текст, изображения & см. карточку \\
+strands-decider & Strands Agents & не раскрыта & 2B & текст & см. карточку \\
+laya & Convai & ModernBERT-large & 421M & текст & Apache-2.0 \\
+\end{longtable}
+
+Это хорошая новость для книги: интерфейс стабилизируется, а конкуренция идёт вокруг качества, размера, скорости и модальности. Глава 2 разбирает весь каталог: параметры, квантизацию, контекст, опубликованные бенчмарки, данные обучения и замер на одной машине. Главный вывод той главы можно сформулировать сразу: сравнивать модели по таблицам из разных README нельзя --- у каждого свои наборы, свои метрики и своё железо. В главе 14 мы разберём, почему paired bootstrap на одних и тех же строках --- единственный честный способ сказать «эта модель лучше».
+
+Kev выбран не потому, что он «лучший»: у него открыты код, данные и отчёты, поэтому на нём можно показать внутренности и обучение. Всё, что вы узнаете про контракт, калибровку и оценку, применимо и к другим моделям категории.
+
+\section{Как устроена книга}
+
+Книга идёт от общего к частному и обратно к практике.
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Часть I} --- что такое decision model, каталог Ollama, контракт System One, вероятностный минимум, архитектура, калибровка и ограничения.
+\item
+  \textbf{Часть II} --- внутренности Kev: поток данных, токенизация и маски, LoRA и pointer head, чекпоинты, serving, метрики и research harness.
+\item
+  \textbf{Часть III} --- практика: установка, HTTP API, Python SDK, рецепты, шахматы, сложные кейсы, деплой.
+\item
+  \textbf{Часть IV} --- создание decision-модели с нуля: проект и данные, крошечная модель на PyTorch, переход к масштабу, обучение, калибровка, serving и сквозной проект.
+\item
+  \textbf{Часть V} --- переделка готовых моделей: decoder → decision, encoder → decision, выбор архитектуры, дообучение Kev, full-weight SFT, продвинутые лоссы и release.
+\item
+  \textbf{Часть VI} --- справочник: CLI, переменные окружения, troubleshooting, глоссарий и приложения.
+\end{itemize}
+
+Глава 2 показывает каталог: какие модели существуют, чем они отличаются по размеру, модальности и данным, и как их честно сравнивать. Глава 3 разбирает контракт по полям и показывает все формы запросов и ответов. Глава 4 даёт вероятностный минимум, без которого калибровка превращается в магию. Глава 5 открывает модель и показывает, как state и вопросы превращаются в логиты. Если вы хотите сразу запустить что-то работающее, можно перейти к главе 16 и вернуться назад; если хотите сразу строить свою модель --- к главе 23.
+
+\begin{kevcallout}{Резюме}{accent}
+Decision model читает state, оценивает предложенные варианты и возвращает распределение вероятностей. Варианты приходят в запросе, ответ типизирован, генерации нет. Это делает модель быстрой, дешёвой и удобной для автоматизации, но не отменяет проверки на ваших данных и бизнес-логики вокруг решения.
+\end{kevcallout}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите три задачи из своей работы, где вы сейчас просите языковую модель «определить категорию». Для каждой выпишите state, вопросы и полный список вариантов. Проверьте по четырём условиям из раздела 1.5, где задача ломается.
+\item
+  Преобразуйте одну строку любого публичного датасета классификации в запрос System One: \texttt{state}, один \texttt{choice}, описания вариантов и вариант \texttt{none}. Чего не хватает в описаниях, чтобы человек мог ответить так же, как модель?
+\item
+  Сравните на 20 примерах два подхода: обычную генерацию с промптом «ответь одним словом» и decision-модель. Измерьте задержку, долю ответов, которые не удалось разобрать, и число случаев, где ответ изменился после перестановки вариантов.
+\item
+  Придумайте вопрос, на который в state нет ответа. Что должна вернуть модель: наиболее вероятный вариант, \texttt{none} или высокую неопределённость? Сформулируйте правило для своего приложения.
+\end{enumerate}

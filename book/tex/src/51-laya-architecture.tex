@@ -1,0 +1,241 @@
+Laya --- это decision model из репозитория \texttt{nandhakishorm/laya} (ревизия \texttt{a3f64e7}, клонированная в \texttt{/tmp/laya}). В отличие от Kev и Tev, Laya строится не на causal decoder, а на encoder-подходе: ModernBERT + лёгкая decision head. Вопросы имеют типы (\texttt{choice}, \texttt{score}, \texttt{noul}), а варианты представлены маркерами \texttt{{[}MASK{]}} внутри одной последовательности.
+
+Эта глава объясняет архитектуру и контракт Laya. Следующая --- код, fast path и интеграцию.
+
+\section{Задача Laya}
+
+Laya решает ту же базовую задачу decision API:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state + typed question + options  \PYGZhy{}\PYGZgt{}  answer (+ confidence/score)
+\end{Verbatim}
+\end{kevcodebox}
+
+Но внутренний механизм другой:
+
+\begin{itemize}
+\tightlist
+\item
+  encoder читает весь вход двунаправленно (bidirectional self-attention);
+\item
+  каждый вариант получает свой marker token (\texttt{{[}MASK{]}});
+\item
+  scorer читает hidden state marker'ов и превращает их в logits.
+\end{itemize}
+
+Это ближе к «классификации по маркерам» внутри одного encode pass, чем к causal generation.
+
+\section{Типы вопросов}
+
+В \texttt{laya/common.py} типы вопросов заданы явно:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{QTYPES} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{0}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{score}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{1}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{2}\PYG{p}{\PYGZcb{}}
+\PYG{n}{QTYPE\PYGZus{}NAMES} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{n}{v}\PYG{p}{:} \PYG{n}{k} \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{n}{v} \PYG{o+ow}{in} \PYG{n}{QTYPES}\PYG{o}{.}\PYG{n}{items}\PYG{p}{(}\PYG{p}{)}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Смысл типов:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Тип
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что выбирается
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как интерпретируется
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{choice} & Один вариант из списка & Категориальный выбор \\
+\texttt{score} & Уровень по шкале & Упорядоченные уровни \\
+\texttt{noul} & Нет/да (\texttt{false/true}) & Бинарное утверждение/none-of-the-above стиль \\
+\end{longtable}
+
+Это близко к System One-типам в Kev (\texttt{choice/score/noul}), но реализация и encoding другие.
+
+\section{Как выглядит последовательность}
+
+Laya строит одну последовательность:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[CLS] \PYGZlt{}qtype\PYGZgt{} question: ... [SEP] [MASK] opt1 [MASK] opt2 ... [SEP] state [SEP]
+\end{Verbatim}
+\end{kevcodebox}
+
+Идея:
+
+\begin{itemize}
+\tightlist
+\item
+  instruction/question идёт в начале;
+\item
+  для каждого option вставляется \texttt{{[}MASK{]}} --- это позиция, из которой потом читают score;
+\item
+  state добавляется после вариантов.
+\end{itemize}
+
+ASCII-схема:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+tokens:   [CLS]  type question ... [SEP] [MASK] option A ... [MASK] option B ... [SEP] state ... [SEP]
+roles:     cls    instruction              marker  option span  marker option span        context
+readout:                                  \PYGZca{}                  \PYGZca{}
+                                          scorer reads here  scorer reads here
+\end{Verbatim}
+\end{kevcodebox}
+
+Это удобно для encoder: bidirectional attention может смотреть и на state, и на вопрос, и на варианты.
+
+\section{Роль \texttt{{[}MASK{]}} маркеров}
+
+В BERT-подобных моделях \texttt{{[}MASK{]}} исторически использовался для MLM. В Laya он переиспользуется как «слот ответа» для варианта.
+
+Почему это работает:
+
+\begin{itemize}
+\tightlist
+\item
+  marker находится рядом с текстом варианта;
+\item
+  encoder даёт marker'у контекстное hidden state;
+\item
+  decision head читает hidden state marker'а, а не текстовый decode.
+\end{itemize}
+
+То есть \texttt{{[}MASK{]}} здесь --- не «пропущенное слово», а «позиция для scoring».
+
+\section{Архитектура модели}
+
+Упрощённо:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+input\PYGZus{}ids / attention / layout
+        |
+        v
+ModernBERT encoder (bidirectional)
+        |
+        v
+hidden states for all tokens
+        |
+        +\PYGZhy{}\PYGZhy{}\PYGZgt{} gather marker positions \PYGZhy{}\PYGZgt{} scorer \PYGZhy{}\PYGZgt{} logits per option
+        |
+        +\PYGZhy{}\PYGZhy{}\PYGZgt{} pooled/cls/act head (в зависимости от реализации) \PYGZhy{}\PYGZgt{} act/confidence
+\end{Verbatim}
+\end{kevcodebox}
+
+Главные компоненты (см. \texttt{common.py}):
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{build\_sequence()} / \texttt{render\_options()} --- превращают вопрос в токены и marker positions;
+\item
+  encoder backbone --- даёт контекстные представления;
+\item
+  \texttt{scorer} --- linear head над marker hidden states;
+\item
+  \texttt{act\_head} / confidence-related path --- вспомогательная оценка действия/уверенности (в fast path используется отдельно).
+\end{itemize}
+
+\section{Сравнение с Kev}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Аспект
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Laya
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Kev
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Backbone & Encoder (ModernBERT) & Causal LM decoder (Qwen3.5) \\
+Attention & Bidirectional внутри окна & Causal / block-causal \\
+Представление option & \texttt{{[}MASK{]}} marker рядом с option text & \texttt{\textless{}/opt\textgreater{}} span + \texttt{\textless{}decide\textgreater{}} pointer query \\
+Несколько вопросов & Обычно отдельные encode/последовательности по задаче & Один request может содержать несколько questions; packed/row form \\
+Изоляция вопросов & Естественно разделены по отдельным прогоном/структуре & Явная block-causal mask или row form \\
+Позиции & Обычные encoder positions + layout/mask & Явные \texttt{pos/seg/opt}, prefix+branches \\
+Основной runtime & Python + encoder fast path & Python/serve/MLX/CUDA path \\
+\end{longtable}
+
+\section{Когда encoder-подход удобен}
+
+Плюсы Laya-подхода:
+
+\begin{itemize}
+\tightlist
+\item
+  простая mental model: один encoder pass, marker logits;
+\item
+  bidirectional контекст естественен для понимания state;
+\item
+  хорошая база для CPU/fast path.
+\end{itemize}
+
+Ограничения:
+
+\begin{itemize}
+\tightlist
+\item
+  длинный state + много вариантов упираются в окно encoder;
+\item
+  multi-question packed контракт не такой, как у Kev;
+\item
+  architecture-specific оптимизации отличаются от causal LLM serving stack.
+\end{itemize}
+
+\section{Источник}
+
+\begin{itemize}
+\tightlist
+\item
+  Репозиторий: \texttt{https://github.com/nandhakishorm/laya}
+\item
+  Ревизия, разобранная в книге: \texttt{a3f64e7} (локальный clone: \texttt{/tmp/laya})
+\item
+  Ключевые файлы: \texttt{laya/common.py}, \texttt{laya/fast.py}, README
+\end{itemize}
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  Laya --- encoder decision model, а не causal decoder.
+\item
+  Типы вопросов (\texttt{choice/score/noul}) встроены в контракт.
+\item
+  \texttt{{[}MASK{]}} используется как marker для чтения score варианта.
+\item
+  Это архитектурно проще в некоторых местах, но отличается от Kev по mask/branch/multi-question механике.
+\end{itemize}
+
+\section*{Источники}
+
+\begin{itemize}
+\tightlist
+\item
+  Laya repository: https://github.com/nandhakishorm/laya
+\item
+  Разобранная ревизия: \texttt{a3f64e7} (локальный clone \texttt{/tmp/laya})
+\item
+  Локальные файлы: \texttt{laya/common.py}, \texttt{README.md}
+\end{itemize}

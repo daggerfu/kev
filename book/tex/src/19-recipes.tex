@@ -1,0 +1,454 @@
+Большинство задач, которые решает decision-модель, сводятся к десятку повторяющихся форм: разметить тикет, проверить политику, выбрать инструмент, извлечь поле, оценить риск, поставить приоритет, решить, звать ли человека. Формы различаются state, набором вопросов и порогом, но не архитектурой. Эта глава --- набор коротких рецептов. Каждый описывает state, вопросы, критерии, порог, типичные отказы и способ измерения.
+
+Рецепт --- не готовый продукт. Это отправная точка: скопируйте JSON, замените домен, прогоните на своих данных. Числа порогов здесь иллюстративные; их надо подбирать на своём workload, а не брать из книги.
+
+\section{Общий шаблон}
+
+У каждого рецепта пять частей:
+
+\begin{longtable}[]{@{}ll@{}}
+\toprule\noalign{}
+Часть & Вопрос, на который отвечает \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+State & Что модель видит и чего она не видит \\
+Questions & Какие решения принимаются за один проход \\
+Criteria & Какие варианты считаются полными и взаимоисключающими \\
+Threshold & Когда ответ автоматический, а когда --- человек \\
+Evaluation & Как вы поймёте, что стало лучше \\
+\end{longtable}
+
+Порог --- не одно число на всё. У Choice это \texttt{confidence}, у Noul --- \texttt{p(true)}, у Score --- распределение по уровням. Смешивать их нельзя: \texttt{confidence\ =\ 0.9} для Choice с тремя вариантами и \texttt{noul\ =\ 0.9} --- разные события.
+
+\section{SRE incident routing}
+
+Частый production-кейс: алерт нужно разметить по команде, признаку влияния на клиентов и срочности. Один state, три вопроса.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}service\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}checkout\PYGZhy{}api\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}alert\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}5xx rate \PYGZgt{} 7\PYGZpc{} for 5 minutes\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}deploy\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}checkout\PYGZhy{}api 2.14.0 deployed 8 minutes ago\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}region\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}eu\PYGZhy{}west\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}customer\PYGZus{}reports\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{12}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}team\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team should own the incident first?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}sre\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Infrastructure, deploy, availability, paging\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}backend\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Application bugs and regressions\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}payments\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Payment provider or charge flow failures\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}data\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Data pipeline, ETL, stale analytics\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}customer\PYGZus{}impact\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Is there confirmed customer impact?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}false\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}internal signal only\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}true\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}customers are affected now\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}urgency\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How urgent is the incident?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}can wait\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}this shift\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}page now\PYGZdq{}}\PYG{p}{]}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Порог: \texttt{team} автоматически, если \texttt{confidence\ \textgreater{}=\ 0.8}; иначе --- on-call дежурный. \texttt{urgency\ ==\ "page\ now"} и \texttt{customer\_impact\ ==\ true} поднимают инцидент в paging, но не меняют owner-команду автоматически. \texttt{team} и \texttt{urgency} не должны противоречить данным state: если ошибка после деплоя, \texttt{sre/backend} вероятнее, чем \texttt{data}.
+
+Отказы: один алерт с несколькими причинами (деплой + платёжный провайдер), шумный мониторинг, дублирующие алерты, неполный state без deploy/region. Evaluation: accuracy по каждой оси отдельно, coverage при бюджете ошибок по paging-решениям, матрица ошибок \texttt{team\ ×\ true}.
+
+\section{Moderation policy}
+
+Задача --- не «токсично ли», а «какое правило нарушено». Это Choice с политикой в критериях и отдельным Noul на «есть ли нарушение вообще».
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}text\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}...\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}violates\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Does this text violate any policy?\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}policy\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which policy is the closest match?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}harassment\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Targeted abuse or threats\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}spam\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Unsolicited promotion or scams\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}adult\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Sexual content involving minors\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}none\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}No policy applies\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Два вопроса, а не один, потому что «нет нарушения» и «нарушение есть, но какое» --- разные решения. Если объединить их в один Choice, модель будет выбирать \texttt{none} как обычный вариант и не покажет уверенность в самом факте нарушения.
+
+Порог: автоматическое удаление только при \texttt{violates\ \textgreater{}=\ 0.95} и \texttt{policy\ !=\ none}; всё остальное --- человек. Ложное удаление дороже пропуска в большинстве доменов, поэтому порог асимметричен. Evaluation: precision/recall по каждому классу, отдельно цена ложных срабатываний.
+
+\section{Routing инструментов (agent tool choice)}
+
+Агент выбирает один инструмент из закрытого списка. Это Choice, где критерии --- инструменты, а state --- задача и доступные аргументы.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}request\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Check whether checkout\PYGZhy{}api was deployed in the last hour and notify on\PYGZhy{}call\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}tools\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}search\PYGZus{}runbook\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}sql\PYGZus{}logs\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}send\PYGZus{}page\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}rollback\PYGZus{}deploy\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}tool\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which tool should run next?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}search\PYGZus{}runbook\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Search runbooks and incident docs\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}sql\PYGZus{}logs\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Query logs/metrics store\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}send\PYGZus{}page\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Page the on\PYGZhy{}call engineer\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}rollback\PYGZus{}deploy\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Roll back the current deployment\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}none\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}No tool is appropriate\PYGZdq{}}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Правила: инструменты с побочными эффектами (\texttt{rollback\_deploy}, \texttt{send\_page}) не запускаются по одному confidence; нужен policy-слой. \texttt{none} обязателен: без него модель выберет ближайший инструмент даже когда ни один не подходит. Evaluation: точность выбора, доля \texttt{none}, стоимость ошибочного вызова (особенно для side-effect tools).
+
+\section{Извлечение поля как Choice}
+
+Иногда «извлечение» --- это выбор из известного словаря. Дата, категория, валюта, тип документа. Если значения закрыты, decision-модель работает лучше, чем генерация.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}text\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}The contract starts on March 1, 2027 and renews annually.\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}start\PYGZus{}month\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}In which month does the contract start?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}January\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}February\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}March\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{null}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}renews\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Does the contract renew automatically?\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если значений слишком много (все даты, все суммы), это уже не Choice. Тогда либо нормализуйте пространство (месяц вместо даты), либо извлекайте регуляркой и просите модель проверить кандидата. Арифметику не доверяйте модели: считайте кодом и кладите результат в state.
+
+\section{Оценка и ранжирование}
+
+Score подходит для релевантности, риска, качества. Важно, чтобы уровни были описаны и упорядочены.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}query\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}refund policy\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}document\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}...\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}relevance\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How relevant is this document to the query?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}irrelevant\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}tangential\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}relevant\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}directly answers\PYGZdq{}}\PYG{p}{]}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{score} --- ожидаемый уровень, а не argmax. Для ранжирования сортируйте по \texttt{score}, но помните: разница 0.1 между документами может быть шумом. Если нужен строгий порядок, сравнивайте пары или используйте \texttt{probabilities}, а не одно число.
+
+Evaluation: корреляция с человеческими оценками (Spearman), NDCG на топ-k, доля инверсий в парах. Accuracy здесь не работает: уровни упорядочены, и ошибка на соседний уровень дешевле, чем на два.
+
+\section{Порог abstention}
+
+Абстенция --- это не отдельный тип вопроса, а правило поверх ответа. Три способа:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Порог confidence.} Если \texttt{confidence\ \textless{}\ T}, отправить человеку. Работает для Choice.
+\item
+  \textbf{Noul-вопрос.} «Достаточно ли данных для ответа?» Отдельный вопрос, обученный на evidence-free записях.
+\item
+  \textbf{None-вариант.} Добавить \texttt{none} в критерии и считать его ответом. Требует обучения с обеих сторон (глава 7).
+\end{enumerate}
+
+Порог выбирают по стоимости ошибок, а не по «красивой» доле. Постройте кривую coverage@error на своих данных: для каждого \texttt{T} --- доля автоматических ответов и доля ошибок среди них. Выберите точку, где стоимость ошибки плюс стоимость ручной проверки минимальна.
+
+Не ставьте один порог на все типы вопросов. Choice с двумя вариантами и Score с пятью уровнями имеют разные распределения confidence.
+
+\section{Multi-question дашборд}
+
+Один state, десять вопросов --- это дешевле, чем десять запросов, потому что state считается один раз. Но есть предел: каждый вопрос добавляет ветку, а ветки делят бюджет \texttt{max\_packed}.
+
+Практика: 5--8 вопросов на state --- комфортно; 20 --- возможно, но проверьте \texttt{fits} и латентность; 100 --- почти наверняка упрётесь в память или в качество. Если вопросов много, сгруппируйте их по смыслу и сделайте несколько запросов с одним state: prefix cache сделает повторный state дешёвым.
+
+Следите за согласованностью: вопросы изолированы, поэтому модель может ответить \texttt{team\ =\ billing} и \texttt{needs\_refund\ =\ false} на одном и том же тексте. Если ответы должны быть согласованы, добавьте вопрос-валидатор или проверку в коде.
+
+\section{Батч-джобы}
+
+Офлайн-разметка 100 000 записей --- это не поток интерактивных запросов. Схема:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Прочитать JSONL, проверить схему и \texttt{fits}.
+\item
+  Разбить на порции по 500--2 000.
+\item
+  Отправить с конкурентностью 32--64, сохранять результаты по мере завершения.
+\item
+  Писать \texttt{id}, ответ, \texttt{confidence}, \texttt{request\_id}, версию чекпоинта.
+\item
+  При падении продолжить с последнего записанного \texttt{id}, а не с начала.
+\end{enumerate}
+
+Идемпотентность: \texttt{POST\ /v1/systemone} не имеет побочных эффектов, поэтому повтор безопасен. Но если вы пишете в базу, делайте upsert по \texttt{id}, а не insert.
+
+Для больших батчей считайте стоимость по GPU-часам, а не по токенам. Один час L4 дешевле, чем 100 000 запросов через внешний API, если вы утилизируете GPU.
+
+\section{Бюджет задержки и стоимости}
+
+Грубая модель: время запроса ≈ время state + время веток + очередь. State доминирует на длинных документах, ветки --- на многих вопросах. Prefix cache убирает повторный state, но не ветки.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Профиль
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что дорого
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Длинный документ, 1 вопрос & state & сократить документ, retrieval \\
+Короткий текст, 20 вопросов & ветки & разбить на два запроса, кэш state \\
+Много клиентов & очередь & батчинг, больше GPU \\
+Редкие запросы & cold start & держать сервер тёплым \\
+\end{longtable}
+
+Стоимость на миллион запросов считайте по формуле из главы 8: \texttt{\$/ч\ ×\ 1\ 000\ 000\ /\ rps\ /\ 3600}. Для 100 запросов в день свой GPU почти всегда дороже API; для 100 запросов в секунду --- наоборот.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не оптимизируйте среднюю задержку, если у вас есть хвост. Один запрос с 8 000 токенов state может занять в десятки раз больше, чем короткий, и именно он определяет таймаут клиента. Смотрите p95/p99, а не среднее.
+\end{kevcallout}
+
+\section{Анти-паттерны}
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Один вопрос «что делать» с двадцатью вариантами.} Модель путает близкие варианты; разбейте на иерархию.
+\item
+  \textbf{Свободный текст в критериях.} Критерии --- имена, а не абзацы; описания короткие.
+\item
+  \textbf{Порог на сырых логитах.} Логиты не нормированы; используйте \texttt{confidence} или \texttt{noul}.
+\item
+  \textbf{Обучение на ответах Jev.} Запрещено правилами репозитория и вредно для качества.
+\item
+  \textbf{Игнорирование \texttt{none}.} Без него модель выбирает неверный вариант вместо отказа.
+\item
+  \textbf{Оценка на трейне.} Метрики будут красивыми и бесполезными.
+\item
+  \textbf{Один state для разных задач.} Разделяйте домены; смешение ухудшает калибровку.
+\end{itemize}
+
+\section{Как адаптировать рецепт}
+
+Начинайте с одного решения, а не с десяти. Если вы не можете назвать метрику для одного вопроса, десять вопросов не спасут. Первый рецепт должен быть скучным: два-четыре варианта, понятный state, измеримая ошибка.
+
+Порядок действий:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Выпишите решение словами.} «Тикет идёт в billing, если речь о платежах». Это будущий критерий.
+\item
+  \textbf{Соберите 100--300 примеров.} Не обязательно размеченных идеально; важно покрыть реальные формулировки.
+\item
+  \textbf{Сделайте baseline.} Правила, регулярки или большинство. Запишите accuracy.
+\item
+  \textbf{Сформулируйте вопросы.} Один вопрос --- одно решение. Не смешивайте «какая команда» и «насколько срочно».
+\item
+  \textbf{Проверьте полноту вариантов.} Что делать с тикетом, который не подходит ни к одной команде? Нужен \texttt{none} или \texttt{other}.
+\item
+  \textbf{Разделите данные по state.} Один тикет не должен попадать в train и test. Для тредов группируйте по пользователю.
+\item
+  \textbf{Прогоните Kev и сравните с baseline.} Если модель не лучше правил, не усложняйте.
+\item
+  \textbf{Посмотрите на ошибки.} Чаще всего проблема в state (не хватает поля) или в критериях (два варианта означают одно и то же).
+\end{enumerate}
+
+State должен содержать то, что видит человек при принятии решения, и не содержать того, что вы знаете только из разметки. Если в state попал \texttt{label} или \texttt{resolution}, модель выучит shortcut и покажет красивые числа на трейне.
+
+Критерии должны быть взаимоисключающими и полными. «Billing» и «refunds» могут пересекаться; если это разные команды, опишите границу в описаниях. Если вариантов больше десяти, подумайте об иерархии: сначала группа, потом конкретный вариант.
+
+\section{Сквозной фрагмент: JSON → порог → очередь}
+
+Соберём triage целиком: запрос, разбор, порог и маршрутизация.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typesafe\PYGZus{}sdk}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Choice}\PYG{p}{,} \PYG{n}{Noul}\PYG{p}{,} \PYG{n}{Score}\PYG{p}{,} \PYG{n}{TypeSafeClient}
+
+\PYG{n}{TEAM\PYGZus{}T} \PYG{o}{=} \PYG{l+m+mf}{0.80}
+\PYG{n}{ANGRY\PYGZus{}T} \PYG{o}{=} \PYG{l+m+mf}{0.70}
+
+\PYG{n}{state} \PYG{o}{=} \PYG{p}{\PYGZob{}}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{subject}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Charged twice for order \PYGZsh{}4821}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{body}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I was billed twice this month. I need this fixed today.}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{customer}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{plan}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pro}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{tenure\PYGZus{}months}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+m+mi}{14}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{p}{\PYGZcb{}}
+
+\PYG{k}{with} \PYG{n}{TypeSafeClient}\PYG{p}{(}\PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{as} \PYG{n}{client}\PYG{p}{:}
+    \PYG{n}{resp} \PYG{o}{=} \PYG{n}{client}\PYG{o}{.}\PYG{n}{system\PYGZus{}one}\PYG{p}{(}
+        \PYG{n}{state}\PYG{o}{=}\PYG{n}{state}\PYG{p}{,}
+        \PYG{n}{questions}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{team}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Choice}\PYG{p}{(}
+                \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Which team should handle this ticket?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Payments, invoices, refunds}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                          \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{shipping}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Delivery and tracking}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                          \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Login and permissions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                          \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{technical}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Bugs and product errors}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+            \PYG{p}{)}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{angry}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Noul}\PYG{p}{(}\PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is the customer visibly upset?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{priority}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Score}\PYG{p}{(}\PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{How urgent is this ticket?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                              \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{can wait}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{this week}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{today}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}\PYG{p}{,}
+        \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{p}{)}
+
+\PYG{n}{team} \PYG{o}{=} \PYG{n}{resp}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{team}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+\PYG{k}{if} \PYG{n}{team}\PYG{o}{.}\PYG{n}{confidence} \PYG{o}{\PYGZlt{}} \PYG{n}{TEAM\PYGZus{}T}\PYG{p}{:}
+    \PYG{n}{route\PYGZus{}to\PYGZus{}human}\PYG{p}{(}\PYG{n}{state}\PYG{p}{,} \PYG{n}{reason}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{low\PYGZus{}confidence}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{payload}\PYG{o}{=}\PYG{n}{resp}\PYG{o}{.}\PYG{n}{model\PYGZus{}dump}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+\PYG{k}{else}\PYG{p}{:}
+    \PYG{n}{assign}\PYG{p}{(}\PYG{n}{team}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{,} \PYG{n}{state}\PYG{p}{)}
+
+\PYG{k}{if} \PYG{n}{resp}\PYG{o}{.}\PYG{n}{nouls}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{angry}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{noul} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{n}{ANGRY\PYGZus{}T} \PYG{o+ow}{or} \PYG{n}{resp}\PYG{o}{.}\PYG{n}{scores}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{priority}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{score} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{l+m+mi}{2}\PYG{p}{:}
+    \PYG{n}{escalate}\PYG{p}{(}\PYG{n}{state}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Три решения --- три разных порога. \texttt{team.confidence} --- нормированная уверенность Choice. \texttt{angry.noul} --- вероятность \texttt{true}. \texttt{priority.score} --- ожидаемый уровень, а не вероятность; сравнивать его с 0.7 бессмысленно, он в шкале 0..2.
+
+Логируйте \texttt{resp.request\_id}, \texttt{team.probabilities} и версию чекпоинта. Без этого разбор инцидента превращается в гадание. Если ответ низкоуверенный, сохраняйте и его: это материал для следующего обучения.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не маршрутизируйте по \texttt{team.choice}, если \texttt{confidence} низкий, только потому, что argmax всё равно есть. У модели всегда есть argmax. Уверенность --- это то, что отличает решение от догадки.
+\end{kevcallout}
+
+\section{Что измерять в каждом рецепте}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Рецепт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Основная метрика
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Дополнительно
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Срез
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Triage & accuracy по каждой оси & coverage@5\%, матрица ошибок & канал, план, длина \\
+Moderation & precision/recall по классам & доля \texttt{none}, цена FP & язык, тип контента \\
+Routing & exact match инструмента & доля \texttt{none}, стоимость вызова & тип запроса \\
+Extraction & exact match поля & точность по значению & формат документа \\
+Ranking & Spearman / NDCG@k & доля инверсий & длина документа \\
+Abstention & coverage@error, AURC & доля уверенных ошибок & источник \\
+Dashboard & согласованность ответов & калибровка по вопросам & тип тикета \\
+Batch & throughput, доля ошибок & p95 задержки & размер порции \\
+\end{longtable}
+
+Accuracy --- не универсальная метрика. Для ранжирования она бессмысленна, для абстенции --- вредна, для модерации --- скрывает дисбаланс классов. Выбирайте метрику до того, как увидите результат, иначе вы будете подгонять вывод под число.
+
+\begin{kevcallout}{Практика}{practice}
+Для каждого рецепта запишите одну метрику, которую вы готовы защищать перед коллегой, и одну, которую вы будете смотреть в мониторинге. Если это разные метрики, объясните почему.
+\end{kevcallout}
+
+\section{Как выбрать между похожими рецептами}
+
+\textbf{Triage или routing?} Triage раскладывает обращение по очередям; routing выбирает следующее действие. Форма одна --- Choice, --- но последствия разные. Ошибка triage стоит задержки: тикет попадёт не в ту очередь и его переложат. Ошибка routing может стоить денег: не тот инструмент, не тот получатель. Поэтому routing требует более высокого порога и policy-слоя, а triage может позволить себе 0.8.
+
+\textbf{Moderation или triage?} Moderation --- это бинарное решение о нарушении плюс классификация политики. Triage --- многоклассовая маршрутизация без «наказания». Если смешать их в один Choice, модель будет выбирать между «спам» и «billing», хотя это разные оси. Разделяйте: сначала «есть ли нарушение», потом «какое».
+
+\textbf{Извлечение или ранжирование?} Извлечение предполагает известное значение и проверяемое соответствие; ранжирование --- относительный порядок без единственно верного ответа. Если у вас есть ground truth на каждое поле, это извлечение. Если только человеческие оценки релевантности, это Score и корреляция, а не accuracy.
+
+\textbf{Один запрос или несколько?} Один state и много вопросов дешевле по state, но дороже по веткам и сложнее для отладки. Начните с одного вопроса, добавьте второй, измерьте, не ухудшился ли первый. Изоляция гарантирует, что вопросы не влияют друг на друга через внимание, но не гарантирует, что модель одинаково хорошо отвечает на все.
+
+\textbf{Decision-модель или LLM?} Если ответ --- метка из закрытого списка и нужна вероятность, берите decision-модель. Если нужно объяснение, план или текст, используйте LLM, а decision-модель оставьте для финальной метки. Гибрид из главы 8 почти всегда лучше крайностей.
+
+Не добавляйте вопрос «на всякий случай». Каждый вопрос --- это ветка, токены, задержка и ещё одна метрика, которую надо защищать. Если ответ не используется в решении, уберите его.
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  Рецепт --- это state, вопросы, критерии, порог и метрика; архитектура одна.
+\item
+  Support triage: три оси, три порога, матрица ошибок.
+\item
+  Moderation: отдельный Noul на факт нарушения и Choice на политику.
+\item
+  Routing: закрытый список инструментов, обязательный \texttt{none}, policy для побочных эффектов.
+\item
+  Извлечение работает как Choice, пока пространство значений закрыто.
+\item
+  Score --- ожидаемый уровень; ранжируйте по нему, но проверяйте шум.
+\item
+  Абстенция --- правило поверх ответа, а не отдельный тип.
+\item
+  Много вопросов дешевле по state, но дороже по веткам; следите за \texttt{max\_packed}.
+\item
+  Батч-джоб должен уметь продолжить с последней записи.
+\item
+  Смотрите p95/p99, а не среднюю задержку.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите свой домен и заполните таблицу из 19.1 для одного рецепта. Чего не хватает: state, критериев или метрики?
+\item
+  Соберите support-triage JSON для своих тикетов и прогоните 50 записей. Постройте матрицу ошибок \texttt{team\ ×\ true}.
+\item
+  Добавьте в moderation рецепт \texttt{none} и проверьте, как меняется доля автоматических решений при пороге 0.8 и 0.95.
+\item
+  Придумайте routing-задачу с четырьмя инструментами и обязательным \texttt{none}. Какие два инструмента модель путает?
+\item
+  Переделайте извлечение даты в Choice по месяцам. Что вы теряете и что выигрываете по сравнению с регуляркой?
+\item
+  Постройте кривую coverage@error для своего Score-вопроса. Где находится приемлемая точка?
+\item
+  Соберите батч-джоб на 1 000 записей с сохранением по \texttt{id} и прервите его на середине. Продолжите с последней записи.
+\item
+  Посчитайте p50 и p95 задержки на своём трафике. Насколько хвост отличается от среднего и почему?
+\end{enumerate}

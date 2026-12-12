@@ -1,0 +1,268 @@
+Во многих задачах из этой книги у нас уже есть правильный ответ: «этот инцидент --- SEV1», «этот платёж --- fraud review», «этот документ --- договор». Тогда работает supervised learning: показать пример, посчитать loss, обновить модель. Но иногда правильного ответа в датасете нет, а есть только сигнал после действия: пользователь подтвердил операцию, агент решил задачу, игра закончилась победой, релиз не сломал метрику. Здесь начинается reinforcement learning (RL).
+
+Эта глава --- мост, а не полный курс по RL. Цель --- понять, где RL полезен рядом с decision-моделями, где он опасен, и чем он отличается от обычного обучения Kev на размеченных примерах.
+
+\section{Минимальная модель RL}
+
+Базовая петля RL:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state\PYGZus{}t  \PYGZhy{}\PYGZhy{}(policy / agent)\PYGZhy{}\PYGZhy{}\PYGZgt{}  action\PYGZus{}t
+   \PYGZca{}                               |
+   |                               v
+   +\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{}\PYGZhy{} reward\PYGZus{}t \PYGZlt{}\PYGZhy{}\PYGZhy{}\PYGZhy{} environment
+                    |
+                    v
+                 state\PYGZus{}\PYGZob{}t+1\PYGZcb{}
+\end{Verbatim}
+\end{kevcodebox}
+
+Термины:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Термин
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Смысл
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Пример (маршрутизация тикетов)
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+State & Что агент видит сейчас & Текст тикета, метаданные клиента, история \\
+Action & Что агент делает & \texttt{billing}, \texttt{support}, \texttt{escalate} \\
+Reward & Числовой сигнал качества & +1 если решено без переоткрытия, -1 если ошибка \\
+Policy & Правило выбора действия & \(\\pi(a \\mid s)\) --- вероятность действия в состоянии \\
+Trajectory & Последовательность шагов & \(s_0,a_0,r_0,s_1,a_1,r_1,...\) \\
+Return & Накопленная награда & \(G_t = r_t + \\gamma r_{t+1} + ...\) \\
+Discount \(\\gamma\) & Насколько важны будущие награды & 0.99 --- будущее важно, 0 --- только текущий шаг \\
+\end{longtable}
+
+В decision-модели действие часто дискретное и уже похоже на \texttt{choice}: выбрать один вариант. Разница в том, что в supervised-данных «правильный вариант» дан заранее, а в RL качество действия проявляется через reward.
+
+\section{Reward: главный источник силы и главный источник ошибок}
+
+Reward должен измерять то, что вы действительно хотите оптимизировать. Это сложнее, чем звучит.
+
+Пример: next best action в продукте.
+
+\begin{longtable}[]{@{}lrl@{}}
+\toprule\noalign{}
+Действие & Короткий reward & Долгий эффект \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Показать агрессивный upsell & +1 (клик) & -2 (раздражение, churn) \\
+Показать полезную подсказку & 0 (нет клика) & +1 (удержание) \\
+Ничего не делать & 0 & 0 \\
+\end{longtable}
+
+Если оптимизировать только клик, policy научится спаму. Это reward hacking: модель максимизирует измеренную награду, а не реальную цель.
+
+Практическое правило:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+Сначала определи, какой плохой оптимум возможен при этом reward.
+Только потом обучай policy.
+\end{Verbatim}
+\end{kevcodebox}
+
+\section{Policy gradient: интуиция}
+
+В supervised learning у нас есть label \(y\) и loss \(-\\log p_\\theta(y\\mid x)\). В RL label может быть неизвестен, но есть reward \(R\) после выбранного действия \(a\).
+
+Policy gradient (очень упрощённо) двигает вероятность хороших действий вверх:
+
+\begin{kevformula}{Policy gradient (интуиция)}
+\[
+\nabla_\theta J(\theta) = \mathbb{E}\left[ R \\; \nabla_\theta \log \pi_\theta(a \mid s) \right]
+\]
+\kevformulanote{Символы: \(\pi_\theta(a\mid s)\) --- policy, \(a\) --- выбранное действие, \(R\) --- reward/return. Чтение: если действие привело к большому reward, увеличить его вероятность; если к плохому --- уменьшить. Где в decision-моделях: действие \(a\) похоже на выбор option; но reward часто шумный и задержанный.}
+\end{kevformula} Это похоже на cross-entropy, но вместо фиксированного правильного класса используется reward. Из-за этого RL обычно шумнее и дороже supervised learning.
+
+\section{Карта методов: PPO, GRPO, DPO, RLHF/RLAIF}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 8\tabcolsep) * \real{0.2000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Метод
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Нужен reward model?
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Нужны онлайн-роллауты?
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Идея
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда полезен
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+PPO & Обычно да/или env reward & Да & Ограничивает слишком большой шаг policy & Классический RLHF/RL с env \\
+GRPO & Часто нет отдельного critic & Да & Сравнивает группу ответов по reward & LLM reasoning/verifiable tasks \\
+DPO & Нет & Нет & Учится прямо на предпочтениях «лучше/хуже» & Когда есть пары предпочтений \\
+RLHF & Обычно да & Часто да & Reward model обучается на человеческих предпочтениях & Субъективное качество \\
+RLAIF & Обычно да & Часто да & Предпочтения/оценки даёт модель & Дешевле RLHF, но риск bias \\
+\end{longtable}
+
+Для decision-моделей важно различать:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{verifiable reward} --- можно проверить автоматически (тест прошёл, ответ совпал, правила соблюдены);
+\item
+  \textbf{preference reward} --- «ответ A лучше B» по мнению человека/модели.
+\end{itemize}
+
+Verifiable reward надёжнее. Preference reward полезен для субъективных задач, но наследует bias судьи.
+
+\section{Где RL уместен для decision-моделей}
+
+RL имеет смысл, когда:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Есть среда/процесс, который реагирует на действие.
+\item
+  Качество видно только после действия (delayed feedback).
+\item
+  Можно безопасно собирать данные или симулировать среду.
+\item
+  Цена ошибки контролируема.
+\end{enumerate}
+
+Хорошие кандидаты:
+
+\begin{itemize}
+\tightlist
+\item
+  выбор следующего шага агента (какой инструмент вызвать);
+\item
+  ранжирование/выбор действия в симуляторе;
+\item
+  оптимизация многошаговой стратегии, где один supervised label слишком груб.
+\end{itemize}
+
+Плохие кандидаты:
+
+\begin{itemize}
+\tightlist
+\item
+  медицинские/юридические решения с высокой ценой ошибки и слабым reward;
+\item
+  задачи, где уже есть качественные размеченные данные (supervised проще и стабильнее);
+\item
+  системы, где reward легко взломать.
+\end{itemize}
+
+\section{Как RL сочетается с Kev}
+
+Kev в текущем виде --- supervised decision model: он учится предсказывать правильный вариант по размеченным данным с cross-entropy и дополнительными loss-термами. Это даёт простую, проверяемую тренировочную петлю.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+Supervised Kev:
+  (state, question, options, label) \PYGZhy{}\PYGZgt{} CE/NLL loss \PYGZhy{}\PYGZgt{} update
+
+RL\PYGZhy{}подход (гипотетически):
+  (state, question, options) \PYGZhy{}\PYGZgt{} action \PYGZhy{}\PYGZgt{} env feedback/reward \PYGZhy{}\PYGZgt{} policy update
+\end{Verbatim}
+\end{kevcodebox}
+
+Гибрид, который часто практичнее:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Сначала supervised/pretraining/SFT --- получить разумную policy.
+\item
+  Затем RL/предпочтения --- донастроить поведение там, где важен feedback.
+\item
+  Оценивать теми же продуктами метрик: accuracy, calibration, selective prediction, OOD, cost-of-error.
+\end{enumerate}
+
+Даже если модель обучалась через RL, её ответы всё равно нужно проверять как вероятностный decision API: уверенные ошибки опасны независимо от метода обучения.
+
+\section{Мини-пример: выбор инструмента агентом}
+
+State: пользователь просит «найди последние логи ошибки 500 и предложи фикс».
+
+Варианты действия:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{search\_logs}
+\item
+  \texttt{open\_repo}
+\item
+  \texttt{ask\_clarifying\_question}
+\end{itemize}
+
+Supervised подход: размечаем лучший первый шаг. RL подход: даём reward за успешное решение задачи за меньшее число шагов.
+
+Риск RL: агент научится «выглядеть полезным» (много действий, длинные ответы), но не решать задачу. Поэтому reward должен включать проверяемый исход (например, найден нужный лог/тест пройден), а не только длину или уверенность.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Придумайте reward для маршрутизации инцидентов. Какие два способа reward hacking вы видите?
+\item
+  Почему supervised learning обычно стартует проще, чем RL, когда есть размеченные данные?
+\item
+  В чём разница между DPO и PPO с точки зрения данных?
+\item
+  Для задачи «выбор инструмента агентом» предложите verifiable reward.
+\item
+  Какие метрики из главы 4/6 вы бы всё равно применили к модели после RL?
+\end{enumerate}
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  RL оптимизирует поведение через reward, а не через прямой label на каждом примере.
+\item
+  Главное в RL --- корректный reward; плохой reward даёт reward hacking.
+\item
+  Для decision-моделей RL полезен в средах с feedback, но supervised baseline обычно дешевле и стабильнее.
+\item
+  Даже RL-модель нужно оценивать calibration/NLL/selective metrics, а не только средним reward.
+\end{itemize}
+
+\section*{Источники}
+
+\begin{itemize}
+\tightlist
+\item
+  Sutton, Barto. \emph{Reinforcement Learning: An Introduction} (2nd ed.). http://incompleteideas.net/book/the-book-2nd.html
+\item
+  Schulman et al.~PPO (2017). https://arxiv.org/abs/1707.06347
+\item
+  Rafailov et al.~DPO (2023). https://arxiv.org/abs/2305.18290
+\item
+  Ouyang et al.~InstructGPT/RLHF (2022). https://arxiv.org/abs/2203.02155
+\end{itemize}

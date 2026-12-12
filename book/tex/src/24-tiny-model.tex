@@ -1,0 +1,489 @@
+Всё, что делает Kev, можно собрать на ноутбуке за несколько минут и полторы сотни строк. Не потому, что Kev простой, а потому, что ядро у него маленькое: последовательность, маска, несколько состояний на границах вариантов и один слой, который превращает эти состояния в вероятности. Всё остальное --- масштаб, предобученная база, LoRA, сервер.
+
+Эта глава строит такую модель с нуля на случайных весах. Никакого Qwen, никакого Hugging Face, только \texttt{torch}. Задача синтетическая: по тексту тикета выбрать одну из трёх команд. Модель обучится на 3 000 примерах на CPU за 15--20 минут и покажет те же шаги, что и Kev: \texttt{encode}, маска, pointer head, cross-entropy, температура.
+
+Код ниже --- учебный. Он не претендует на качество Kev и не использует его чекпоинты. Его цель --- сделать невидимые части видимыми.
+
+\section{Что мы строим}
+
+Три решения, три варианта, один текстовый вход:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+state: \PYGZdq{}the package with my order arrived two weeks late\PYGZdq{}
+options: shipping | billing | access
+answer: shipping
+\end{Verbatim}
+\end{kevcodebox}
+
+Модель должна вернуть распределение по вариантам, а не слово. Обучение --- обычная классификация с cross-entropy, но с двумя деталями Kev: варианты подаются в одном проходе вместе с state, а читаются на границах вариантов, а не с первого токена.
+
+Всё вместе занимает около 76 тысяч параметров. Это на пять порядков меньше Kev-4B, и этого достаточно, чтобы увидеть механику.
+
+\section{Данные}
+
+Синтетика здесь не компромисс, а необходимость: она убирает вопрос «где взять датасет» и оставляет вопрос «как устроена модель». Три класса, по десять шаблонов на класс, случайное существительное в слоте и случайный набор служебных слов. Слова перемешиваются --- модель не должна выучить позицию ключевого слова.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{OPTIONS} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{payments invoices and refunds}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+           \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{shipping}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{delivery tracking and lost parcels}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+           \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{login password and account access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{n}{KEYS} \PYG{o}{=} \PYG{n+nb}{list}\PYG{p}{(}\PYG{n}{OPTIONS}\PYG{p}{)}
+\PYG{n}{THINGS} \PYG{o}{=} \PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{order}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{package}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{invoice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{account}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{subscription}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{purchase}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{delivery}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{payment}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+\PYG{n}{TEMPLATES} \PYG{o}{=} \PYG{p}{\PYGZob{}}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{i was charged twice for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the invoice amount for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ is wrong}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{please refund the money for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{my card was billed two times for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the payment for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ did not go through}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{i see an extra charge on the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ was billed at the wrong price}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{i need a refund for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ payment failed but the money left}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{you charged me for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ twice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{shipping}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ arrived two weeks late}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the tracking for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ has not updated}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                 \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ is lost in transit}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ went to the wrong address}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                 \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ arrived damaged}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ never arrived}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the courier left the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ outside}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                 \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ is stuck at the depot}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ delivery was rescheduled again}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                 \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{i am still waiting for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{access}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{i cannot log in to my }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{my password for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ does not work}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+               \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ is locked}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{i lost access to the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ after the reset}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+               \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the login page for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ rejects me}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ says my account does not exist}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+               \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{i cannot reset the password for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ keeps logging me out}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+               \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{two factor codes for the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ never arrive}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{the }\PYG{l+s+si}{\PYGZob{}x\PYGZcb{}}\PYG{l+s+s2}{ permissions are wrong}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+\PYG{p}{\PYGZcb{}}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{example}\PYG{p}{(}\PYG{n}{rng}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{label} \PYG{o}{=} \PYG{n}{rng}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{(}\PYG{n}{KEYS}\PYG{p}{)}
+    \PYG{n}{text} \PYG{o}{=} \PYG{n}{rng}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{(}\PYG{n}{TEMPLATES}\PYG{p}{[}\PYG{n}{label}\PYG{p}{]}\PYG{p}{)}\PYG{o}{.}\PYG{n}{format}\PYG{p}{(}\PYG{n}{x}\PYG{o}{=}\PYG{n}{rng}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{(}\PYG{n}{THINGS}\PYG{p}{)}\PYG{p}{)}
+    \PYG{n}{words} \PYG{o}{=} \PYG{n}{text}\PYG{o}{.}\PYG{n}{split}\PYG{p}{(}\PYG{p}{)} \PYG{o}{+} \PYG{n}{rng}\PYG{o}{.}\PYG{n}{sample}\PYG{p}{(}\PYG{n}{FILLER}\PYG{p}{,} \PYG{n}{rng}\PYG{o}{.}\PYG{n}{randint}\PYG{p}{(}\PYG{l+m+mi}{0}\PYG{p}{,} \PYG{l+m+mi}{6}\PYG{p}{)}\PYG{p}{)}
+    \PYG{n}{rng}\PYG{o}{.}\PYG{n}{shuffle}\PYG{p}{(}\PYG{n}{words}\PYG{p}{)}
+    \PYG{k}{return} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ }\PYG{l+s+s2}{\PYGZdq{}}\PYG{o}{.}\PYG{n}{join}\PYG{p}{(}\PYG{n}{words}\PYG{p}{)}\PYG{p}{,} \PYG{n}{label}
+\end{Verbatim}
+\end{kevcodebox}
+
+Сплиты фиксированы зёрнами: 3 000 примеров на обучение, 400 на калибровку температуры, 400 на тест. Тест не используется при выборе гиперпараметров --- иначе он перестаёт быть тестом.
+
+\begin{kevcallout}{Ловушка}{trap}
+В синтетике легко получить 100\% accuracy и не понять ничего. Если шаблоны обучения и теста совпадают дословно, модель запоминает строки. Здесь слова перемешиваются и добавляются случайные, но этого всё равно мало: проверяйте модель на формулировках, которых не было в шаблонах.
+\end{kevcallout}
+
+\section{Одна запись как последовательность}
+
+Kev не кодирует state и каждый вариант отдельными запросами. Он собирает одну последовательность: state, затем варианты, каждый со своим маркером границы. Для нашей игрушки маркер один --- \texttt{\textless{}opt\textgreater{}}.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+[ the package ... late ] [ payments invoices ... billing \PYGZlt{}opt\PYGZgt{} ] [ delivery ... shipping \PYGZlt{}opt\PYGZgt{} ] [ login ... access \PYGZlt{}opt\PYGZgt{} ]
+         сегмент 0                        сегмент 1                          сегмент 2                       сегмент 3
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{encode} возвращает три вещи: \texttt{ids} (номер токена), \texttt{seg} (номер сегмента) и \texttt{bounds} (позиции \texttt{\textless{}opt\textgreater{}}). Сегмент 0 --- общий state; сегменты 1..K --- ветки вариантов.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{encode}\PYG{p}{(}\PYG{n}{state}\PYG{p}{,} \PYG{n}{options}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg} \PYG{o}{=} \PYG{p}{[}\PYG{n}{stoi}\PYG{p}{[}\PYG{n}{c}\PYG{p}{]} \PYG{k}{for} \PYG{n}{c} \PYG{o+ow}{in} \PYG{n}{state}\PYG{p}{]}\PYG{p}{,} \PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{state}\PYG{p}{)}
+    \PYG{n}{bounds} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{n}{name} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{options}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{opt\PYGZus{}ids} \PYG{o}{=} \PYG{p}{[}\PYG{n}{stoi}\PYG{p}{[}\PYG{n}{c}\PYG{p}{]} \PYG{k}{for} \PYG{n}{c} \PYG{o+ow}{in} \PYG{n}{OPTIONS}\PYG{p}{[}\PYG{n}{name}\PYG{p}{]} \PYG{o}{+} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ }\PYG{l+s+s2}{\PYGZdq{}} \PYG{o}{+} \PYG{n}{name}\PYG{p}{]}
+        \PYG{n}{ids} \PYG{o}{+}\PYG{o}{=} \PYG{n}{opt\PYGZus{}ids} \PYG{o}{+} \PYG{p}{[}\PYG{n}{OPT}\PYG{p}{]}
+        \PYG{n}{seg} \PYG{o}{+}\PYG{o}{=} \PYG{p}{[}\PYG{n}{k} \PYG{o}{+} \PYG{l+m+mi}{1}\PYG{p}{]} \PYG{o}{*} \PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{opt\PYGZus{}ids}\PYG{p}{)} \PYG{o}{+} \PYG{l+m+mi}{1}\PYG{p}{)}
+        \PYG{n}{bounds}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg}\PYG{p}{,} \PYG{n}{bounds}
+\end{Verbatim}
+\end{kevcodebox}
+
+Токенизатор здесь посимвольный: словарь --- это \texttt{\textless{}pad\textgreater{}}, \texttt{\textless{}opt\textgreater{}} и все встреченные символы. У Kev словарь Qwen на 248 тысяч токенов, но принцип тот же: текст превращается в последовательность целых чисел, а служебные маркеры --- обычные токены словаря.
+
+Длина записи --- state плюс сумма длин вариантов. Для короткого тикета это 150--200 символов. У Kev лимиты считаются в токенах: 384 на state и 1 024 на state плюс вопрос при обучении, 8 192 и 8 192 на сервере. Игрушка не проверяет лимиты; это упражнение в конце главы.
+
+\section{Маска: общий префикс, изолированные ветки}
+
+Главная деталь. Если подать всё одной последовательностью с обычной каузальной маской, вариант 3 увидит варианты 1 и 2, а state --- нет, но это неважно. Варианты начнут влиять друг на друга, и ответ перестанет быть независимым от порядка. Kev этого не допускает.
+
+Нужна блочно-каузальная маска: токен видит все предыдущие токены своего сегмента и все токены сегмента 0 (state), но не видит другие сегменты. Для записи выше матрица выглядит так (\texttt{■} --- можно смотреть, \texttt{·} --- нельзя):
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+        state   opt1   opt2   opt3
+state    ■■■    ···    ···    ···
+opt1     ■■■    ■··    ···    ···
+opt2     ■■■    ···    ■··    ···
+opt3     ■■■    ···    ···    ■··
+\end{Verbatim}
+\end{kevcodebox}
+
+Внутри state и внутри каждой ветки действует обычная причинность: токен видит себя и предыдущих. Между ветками --- стена.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{causal} \PYG{o}{=} \PYG{n}{pos}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{n}{pos}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}
+\PYG{n}{same} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}\PYG{p}{)} \PYG{o}{\PYGZam{}} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{l+m+mi}{0}\PYG{p}{)}
+\PYG{n}{shared} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{)}
+\PYG{n}{keep} \PYG{o}{=} \PYG{n}{causal}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZam{}} \PYG{p}{(}\PYG{n}{same} \PYG{o}{|} \PYG{n}{shared}\PYG{p}{)}
+\PYG{n}{mask} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{where}\PYG{p}{(}\PYG{n}{keep}\PYG{p}{,} \PYG{l+m+mf}{0.0}\PYG{p}{,} \PYG{n+nb}{float}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZhy{}inf}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{o}{.}\PYG{n}{repeat\PYGZus{}interleave}\PYG{p}{(}\PYG{l+m+mi}{4}\PYG{p}{,} \PYG{n}{dim}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Три строки --- три условия: смотреть только назад, только в свой сегмент, плюс всегда в state. Паддинг получает \texttt{seg\ =\ -1}, поэтому \texttt{same} для него ложно, а \texttt{shared} ложно, и он ни на что не влияет.
+
+\begin{kevcallout}{Под капотом}{accent}
+Именно поэтому гибридные модели Kev считают строки, а не одну packed-запись: у рекуррентных слоёв DeltaNet нет попарной маски внимания, и «стена» между ветками не выражается матрицей. В игрушке слои внимания, поэтому маска работает. В Kev для Qwen3.5 на гибридной базе есть отдельный путь \texttt{forward\_rows\_batch}.
+\end{kevcallout}
+
+\section{Модель}
+
+Модель --- эмбеддинг токенов, позиционный эмбеддинг, два слоя Transformer и один линейный слой на выходе. Никакой головы на \texttt{{[}CLS{]}}, никакой генерации.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{TinyDecision}\PYG{p}{(}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{Module}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{vocab}\PYG{p}{,} \PYG{n}{d}\PYG{o}{=}\PYG{l+m+mi}{48}\PYG{p}{,} \PYG{n}{layers}\PYG{o}{=}\PYG{l+m+mi}{2}\PYG{p}{,} \PYG{n}{heads}\PYG{o}{=}\PYG{l+m+mi}{4}\PYG{p}{,} \PYG{n}{max\PYGZus{}len}\PYG{o}{=}\PYG{l+m+mi}{384}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n+nb}{super}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{tok} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Embedding}\PYG{p}{(}\PYG{n}{vocab}\PYG{p}{,} \PYG{n}{d}\PYG{p}{,} \PYG{n}{padding\PYGZus{}idx}\PYG{o}{=}\PYG{n}{PAD}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{pos} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Embedding}\PYG{p}{(}\PYG{n}{max\PYGZus{}len}\PYG{p}{,} \PYG{n}{d}\PYG{p}{)}
+        \PYG{n}{layer} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{TransformerEncoderLayer}\PYG{p}{(}\PYG{n}{d}\PYG{p}{,} \PYG{n}{heads}\PYG{p}{,} \PYG{l+m+mi}{4} \PYG{o}{*} \PYG{n}{d}\PYG{p}{,} \PYG{n}{batch\PYGZus{}first}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,}
+                                           \PYG{n}{norm\PYGZus{}first}\PYG{o}{=}\PYG{k+kc}{True}\PYG{p}{,} \PYG{n}{dropout}\PYG{o}{=}\PYG{l+m+mf}{0.1}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{encoder} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{TransformerEncoder}\PYG{p}{(}\PYG{n}{layer}\PYG{p}{,} \PYG{n}{layers}\PYG{p}{,} \PYG{n}{enable\PYGZus{}nested\PYGZus{}tensor}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{head} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{d}\PYG{p}{,} \PYG{l+m+mi}{1}\PYG{p}{,} \PYG{n}{bias}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg}\PYG{p}{,} \PYG{n}{bounds}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{B}\PYG{p}{,} \PYG{n}{L} \PYG{o}{=} \PYG{n}{ids}\PYG{o}{.}\PYG{n}{shape}
+        \PYG{n}{pos} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{arange}\PYG{p}{(}\PYG{n}{L}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{ids}\PYG{o}{.}\PYG{n}{device}\PYG{p}{)}
+        \PYG{n}{x} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{tok}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{)} \PYG{o}{+} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{pos}\PYG{p}{(}\PYG{n}{pos}\PYG{p}{)}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{]}
+        \PYG{n}{causal} \PYG{o}{=} \PYG{n}{pos}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{n}{pos}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}
+        \PYG{n}{same} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{==} \PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]}\PYG{p}{)} \PYG{o}{\PYGZam{}} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{l+m+mi}{0}\PYG{p}{)}
+        \PYG{n}{shared} \PYG{o}{=} \PYG{p}{(}\PYG{n}{seg}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{)}
+        \PYG{n}{keep} \PYG{o}{=} \PYG{n}{causal}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZam{}} \PYG{p}{(}\PYG{n}{same} \PYG{o}{|} \PYG{n}{shared}\PYG{p}{)}
+        \PYG{n}{mask} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{where}\PYG{p}{(}\PYG{n}{keep}\PYG{p}{,} \PYG{l+m+mf}{0.0}\PYG{p}{,} \PYG{n+nb}{float}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZhy{}inf}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{o}{.}\PYG{n}{repeat\PYGZus{}interleave}\PYG{p}{(}\PYG{l+m+mi}{4}\PYG{p}{,} \PYG{n}{dim}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)}
+        \PYG{n}{h} \PYG{o}{=} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{encoder}\PYG{p}{(}\PYG{n}{x}\PYG{p}{,} \PYG{n}{mask}\PYG{o}{=}\PYG{n}{mask}\PYG{p}{)}
+        \PYG{n}{hb} \PYG{o}{=} \PYG{n}{h}\PYG{p}{[}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{arange}\PYG{p}{(}\PYG{n}{B}\PYG{p}{)}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]}\PYG{p}{,} \PYG{n}{bounds}\PYG{p}{]}     \PYG{c+c1}{\PYGZsh{} (B, K, d)}
+        \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{head}\PYG{p}{(}\PYG{n}{hb}\PYG{p}{)}\PYG{o}{.}\PYG{n}{squeeze}\PYG{p}{(}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{)}             \PYG{c+c1}{\PYGZsh{} (B, K)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{self.head} --- это и есть pointer head в минимальном виде: один обученный вектор, который сворачивает скрытое состояние границы в одно число. У Kev голова устроена богаче: она читает состояния на нескольких границах, имеет свою температуру и обучается с нуля. Но идея та же --- не генерировать ответ, а оценить готовые варианты.
+
+\section{Формы тензоров}
+
+Пусть \texttt{B\ =\ 64} записи в батче, \texttt{L\ ≈\ 180} токенов, \texttt{K\ =\ 3} варианта, \texttt{d\ =\ 48}, \texttt{H\ =\ 4} головы.
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Шаг & Выражение & Форма \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+ids & \texttt{batch(...)} & \texttt{(B,\ L)} \\
+seg & \texttt{batch(...)} & \texttt{(B,\ L)} \\
+embeddings & \texttt{tok(ids)\ +\ pos(pos)} & \texttt{(B,\ L,\ d)} \\
+mask & \texttt{keep} → float & \texttt{(B×H,\ L,\ L)} \\
+hidden & \texttt{encoder(x,\ mask)} & \texttt{(B,\ L,\ d)} \\
+boundary states & \texttt{h{[}arange,\ bounds{]}} & \texttt{(B,\ K,\ d)} \\
+logits & \texttt{head(hb).squeeze(-1)} & \texttt{(B,\ K)} \\
+probabilities & \texttt{softmax(logits\ /\ T)} & \texttt{(B,\ K)} \\
+\end{longtable}
+
+Маска занимает \texttt{B\ ×\ H\ ×\ L\ ×\ L} чисел. При \texttt{B=64}, \texttt{H=4}, \texttt{L=180} это около 8 миллионов значений --- примерно 32 МБ в fp32 на один слой. У Kev с \texttt{L} в тысячи токенов маска --- главный потребитель памяти, поэтому сервер ограничивает \texttt{SERVE\_MAX\_PACKED} и переключается на строки.
+
+Обратите внимание: число вариантов \texttt{K} не входит в длину \texttt{L} отдельным измерением, оно «размазано» по последовательности. Именно поэтому 255 вариантов --- это длина, а не батч, и именно поэтому стоимость растёт с суммой длин вариантов.
+
+\section{Обучение}
+
+Функция потерь --- cross-entropy по вариантам. Метка --- индекс правильного варианта в текущем порядке. Порядок вариантов перемешивается для каждой записи один раз, чтобы модель не выучила «правильный всегда второй».
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{make\PYGZus{}rows}\PYG{p}{(}\PYG{n}{data}\PYG{p}{,} \PYG{n}{rng}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{rows} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{k}{for} \PYG{n}{text}\PYG{p}{,} \PYG{n}{label} \PYG{o+ow}{in} \PYG{n}{data}\PYG{p}{:}
+        \PYG{n}{opts} \PYG{o}{=} \PYG{n}{KEYS}\PYG{p}{[}\PYG{p}{:}\PYG{p}{]}
+        \PYG{n}{rng}\PYG{o}{.}\PYG{n}{shuffle}\PYG{p}{(}\PYG{n}{opts}\PYG{p}{)}
+        \PYG{n}{rows}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{(}\PYG{n}{text}\PYG{p}{,} \PYG{n}{opts}\PYG{p}{,} \PYG{n}{opts}\PYG{o}{.}\PYG{n}{index}\PYG{p}{(}\PYG{n}{label}\PYG{p}{)}\PYG{p}{)}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{rows}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{batches}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{,} \PYG{n}{size}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{for} \PYG{n}{i} \PYG{o+ow}{in} \PYG{n+nb}{range}\PYG{p}{(}\PYG{l+m+mi}{0}\PYG{p}{,} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{)}\PYG{p}{,} \PYG{n}{size}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{chunk} \PYG{o}{=} \PYG{n}{rows}\PYG{p}{[}\PYG{n}{i}\PYG{p}{:}\PYG{n}{i} \PYG{o}{+} \PYG{n}{size}\PYG{p}{]}
+        \PYG{k}{yield} \PYG{n}{batch}\PYG{p}{(}\PYG{p}{[}\PYG{p}{(}\PYG{n}{s}\PYG{p}{,} \PYG{n}{o}\PYG{p}{)} \PYG{k}{for} \PYG{n}{s}\PYG{p}{,} \PYG{n}{o}\PYG{p}{,} \PYG{n}{\PYGZus{}} \PYG{o+ow}{in} \PYG{n}{chunk}\PYG{p}{]}\PYG{p}{)}\PYG{p}{,} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{p}{[}\PYG{n}{y} \PYG{k}{for} \PYG{n}{\PYGZus{}}\PYG{p}{,} \PYG{n}{\PYGZus{}}\PYG{p}{,} \PYG{n}{y} \PYG{o+ow}{in} \PYG{n}{chunk}\PYG{p}{]}\PYG{p}{)}
+
+\PYG{n}{model} \PYG{o}{=} \PYG{n}{TinyDecision}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{itos}\PYG{p}{)}\PYG{p}{)}
+\PYG{n}{opt} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{optim}\PYG{o}{.}\PYG{n}{AdamW}\PYG{p}{(}\PYG{n}{model}\PYG{o}{.}\PYG{n}{parameters}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,} \PYG{n}{lr}\PYG{o}{=}\PYG{l+m+mf}{3e\PYGZhy{}3}\PYG{p}{,} \PYG{n}{weight\PYGZus{}decay}\PYG{o}{=}\PYG{l+m+mf}{0.05}\PYG{p}{)}
+\PYG{n}{rows} \PYG{o}{=} \PYG{n}{make\PYGZus{}rows}\PYG{p}{(}\PYG{n}{train}\PYG{p}{,} \PYG{n}{random}\PYG{o}{.}\PYG{n}{Random}\PYG{p}{(}\PYG{l+m+mi}{4}\PYG{p}{)}\PYG{p}{)}
+
+\PYG{k}{for} \PYG{n}{epoch} \PYG{o+ow}{in} \PYG{n+nb}{range}\PYG{p}{(}\PYG{l+m+mi}{12}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{model}\PYG{o}{.}\PYG{n}{train}\PYG{p}{(}\PYG{p}{)}
+    \PYG{n}{total} \PYG{o}{=} \PYG{l+m+mf}{0.0}
+    \PYG{k}{for} \PYG{p}{(}\PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg}\PYG{p}{,} \PYG{n}{bounds}\PYG{p}{)}\PYG{p}{,} \PYG{n}{y} \PYG{o+ow}{in} \PYG{n}{batches}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{,} \PYG{l+m+mi}{64}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{logits} \PYG{o}{=} \PYG{n}{model}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg}\PYG{p}{,} \PYG{n}{bounds}\PYG{p}{)}
+        \PYG{n}{loss} \PYG{o}{=} \PYG{n}{F}\PYG{o}{.}\PYG{n}{cross\PYGZus{}entropy}\PYG{p}{(}\PYG{n}{logits}\PYG{p}{,} \PYG{n}{y}\PYG{p}{)}
+        \PYG{n}{opt}\PYG{o}{.}\PYG{n}{zero\PYGZus{}grad}\PYG{p}{(}\PYG{p}{)}\PYG{p}{;} \PYG{n}{loss}\PYG{o}{.}\PYG{n}{backward}\PYG{p}{(}\PYG{p}{)}\PYG{p}{;} \PYG{n}{opt}\PYG{o}{.}\PYG{n}{step}\PYG{p}{(}\PYG{p}{)}
+        \PYG{n}{total} \PYG{o}{+}\PYG{o}{=} \PYG{n}{loss}\PYG{o}{.}\PYG{n}{item}\PYG{p}{(}\PYG{p}{)} \PYG{o}{*} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{y}\PYG{p}{)}
+    \PYG{n+nb}{print}\PYG{p}{(}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{epoch }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{epoch}\PYG{+w}{ }\PYG{o}{+}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{l+s+si}{:}\PYG{l+s+s2}{2d}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{  loss }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{total}\PYG{+w}{ }\PYG{o}{/}\PYG{+w}{ }\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{)}\PYG{l+s+si}{:}\PYG{l+s+s2}{.3f}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Три вещи здесь делают обучение устойчивым. Перемешивание вариантов не даёт выучить позицию. Перемешивание слов в state не даёт выучить шаблон. Отдельный калибровочный сплит нужен для температуры, а не для ранней остановки.
+
+Чего здесь нет и что есть в Kev: LoRA, потому что модель обучается целиком; предобученной базы, потому что словарь строится с нуля; replay и публичных источников, потому что данных ровно столько, сколько сгенерировали.
+
+\section{Оценка и температура}
+
+После обучения считаем accuracy, NLL и ECE, затем подбираем одну температуру на калибровочном сплите и смотрим, что она меняет на тесте.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nd}{@torch}\PYG{o}{.}\PYG{n}{no\PYGZus{}grad}\PYG{p}{(}\PYG{p}{)}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{probs}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{,} \PYG{n}{T}\PYG{o}{=}\PYG{l+m+mf}{1.0}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{out} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{n}{model}\PYG{o}{.}\PYG{n}{eval}\PYG{p}{(}\PYG{p}{)}
+    \PYG{k}{for} \PYG{p}{(}\PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg}\PYG{p}{,} \PYG{n}{bounds}\PYG{p}{)}\PYG{p}{,} \PYG{n}{\PYGZus{}} \PYG{o+ow}{in} \PYG{n}{batches}\PYG{p}{(}\PYG{n}{rows}\PYG{p}{,} \PYG{l+m+mi}{128}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{out}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{n}{F}\PYG{o}{.}\PYG{n}{softmax}\PYG{p}{(}\PYG{n}{model}\PYG{p}{(}\PYG{n}{ids}\PYG{p}{,} \PYG{n}{seg}\PYG{p}{,} \PYG{n}{bounds}\PYG{p}{)} \PYG{o}{/} \PYG{n}{T}\PYG{p}{,} \PYG{n}{dim}\PYG{o}{=}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{)}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{cat}\PYG{p}{(}\PYG{n}{out}\PYG{p}{)}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{nll}\PYG{p}{(}\PYG{n}{p}\PYG{p}{,} \PYG{n}{y}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{return} \PYG{n}{F}\PYG{o}{.}\PYG{n}{nll\PYGZus{}loss}\PYG{p}{(}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{log}\PYG{p}{(}\PYG{n}{p}\PYG{o}{.}\PYG{n}{clamp\PYGZus{}min}\PYG{p}{(}\PYG{l+m+mf}{1e\PYGZhy{}12}\PYG{p}{)}\PYG{p}{)}\PYG{p}{,} \PYG{n}{y}\PYG{p}{)}\PYG{o}{.}\PYG{n}{item}\PYG{p}{(}\PYG{p}{)}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{ece}\PYG{p}{(}\PYG{n}{p}\PYG{p}{,} \PYG{n}{y}\PYG{p}{,} \PYG{n}{bins}\PYG{o}{=}\PYG{l+m+mi}{10}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{conf}\PYG{p}{,} \PYG{n}{pred} \PYG{o}{=} \PYG{n}{p}\PYG{o}{.}\PYG{n}{max}\PYG{p}{(}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{)}\PYG{o}{.}\PYG{n}{values}\PYG{p}{,} \PYG{n}{p}\PYG{o}{.}\PYG{n}{argmax}\PYG{p}{(}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{)}
+    \PYG{n}{acc} \PYG{o}{=} \PYG{p}{(}\PYG{n}{pred} \PYG{o}{==} \PYG{n}{y}\PYG{p}{)}\PYG{o}{.}\PYG{n}{float}\PYG{p}{(}\PYG{p}{)}
+    \PYG{n}{total} \PYG{o}{=} \PYG{l+m+mf}{0.0}
+    \PYG{k}{for} \PYG{n}{lo} \PYG{o+ow}{in} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{linspace}\PYG{p}{(}\PYG{l+m+mi}{0}\PYG{p}{,} \PYG{l+m+mi}{1}\PYG{p}{,} \PYG{n}{bins} \PYG{o}{+} \PYG{l+m+mi}{1}\PYG{p}{)}\PYG{p}{[}\PYG{p}{:}\PYG{o}{\PYGZhy{}}\PYG{l+m+mi}{1}\PYG{p}{]}\PYG{p}{:}
+        \PYG{n}{m} \PYG{o}{=} \PYG{p}{(}\PYG{n}{conf} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{n}{lo}\PYG{p}{)} \PYG{o}{\PYGZam{}} \PYG{p}{(}\PYG{n}{conf} \PYG{o}{\PYGZlt{}} \PYG{n}{lo} \PYG{o}{+} \PYG{l+m+mi}{1} \PYG{o}{/} \PYG{n}{bins}\PYG{p}{)}
+        \PYG{k}{if} \PYG{n}{m}\PYG{o}{.}\PYG{n}{any}\PYG{p}{(}\PYG{p}{)}\PYG{p}{:}
+            \PYG{n}{total} \PYG{o}{+}\PYG{o}{=} \PYG{n}{m}\PYG{o}{.}\PYG{n}{float}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n}{mean}\PYG{p}{(}\PYG{p}{)} \PYG{o}{*} \PYG{n+nb}{abs}\PYG{p}{(}\PYG{n}{acc}\PYG{p}{[}\PYG{n}{m}\PYG{p}{]}\PYG{o}{.}\PYG{n}{mean}\PYG{p}{(}\PYG{p}{)} \PYG{o}{\PYGZhy{}} \PYG{n}{conf}\PYG{p}{[}\PYG{n}{m}\PYG{p}{]}\PYG{o}{.}\PYG{n}{mean}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{total}\PYG{o}{.}\PYG{n}{item}\PYG{p}{(}\PYG{p}{)}
+
+\PYG{n}{grid} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{linspace}\PYG{p}{(}\PYG{l+m+mf}{0.5}\PYG{p}{,} \PYG{l+m+mf}{3.0}\PYG{p}{,} \PYG{l+m+mi}{51}\PYG{p}{)}
+\PYG{n}{best\PYGZus{}T} \PYG{o}{=} \PYG{n+nb}{min}\PYG{p}{(}\PYG{n}{grid}\PYG{o}{.}\PYG{n}{tolist}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,}
+             \PYG{n}{key}\PYG{o}{=}\PYG{k}{lambda} \PYG{n}{T}\PYG{p}{:} \PYG{n}{nll}\PYG{p}{(}\PYG{n}{probs}\PYG{p}{(}\PYG{n}{cal\PYGZus{}rows}\PYG{p}{,} \PYG{n}{T}\PYG{p}{)}\PYG{p}{,} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tensor}\PYG{p}{(}\PYG{p}{[}\PYG{n}{y} \PYG{k}{for} \PYG{n}{\PYGZus{}}\PYG{p}{,} \PYG{n}{\PYGZus{}}\PYG{p}{,} \PYG{n}{y} \PYG{o+ow}{in} \PYG{n}{cal\PYGZus{}rows}\PYG{p}{]}\PYG{p}{)}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Температура не меняет argmax, поэтому accuracy до и после одинаковая. Она меняет NLL и ECE --- то есть то, насколько вероятностям можно верить. Это ровно та операция, которую \texttt{scripts/calibrate\_checkpoint.py} делает для Kev и записывает в \texttt{head.pt}.
+
+Прогон на контейнере с двумя vCPU (10 декабря 2026, \texttt{python3\ tiny\_decision.py}) даёт:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+epoch  1  loss 1.133
+epoch  7  loss 0.976
+epoch 12  loss 0.621
+parameters 76,416
+test accuracy 0.572
+temperature 2.70
+NLL  raw 1.097  calibrated 0.907
+ECE  raw 0.190  calibrated 0.046
+the package with my order arrived two weeks late
+  access    0.377
+  shipping  0.361
+  billing   0.262
+\end{Verbatim}
+\end{kevcodebox}
+
+Числа стоит прочитать медленно, потому что они честнее, чем хотелось бы.
+
+Первый вывод: accuracy 0.572, а не 0.95. Задача оказалась труднее, чем выглядит. Слова в state перемешаны, поэтому «arrived two weeks late» перестаёт быть фразой и становится набором слов; существительные (\texttt{order}, \texttt{package}, \texttt{account}) общие для всех трёх классов; модель маленькая и за 12 эпох не успевает выучить и то, и другое. Это не баг, а свойство постановки: если разрушить порядок, остаётся мешок слов, и в нём классы пересекаются.
+
+Второй вывод: пример внизу классифицирован неверно --- \texttt{access} 0.377 против \texttt{shipping} 0.361. Разница в одну сотую, то есть модель не «уверенно ошибается», а почти не различает. При этом температура 2.70 меняет NLL с 1.097 на 0.907 и ECE с 0.190 на 0.046, не меняя ни одного ответа.
+
+Третий вывод: accuracy 0.572 при трёх классах --- это чуть лучше случайного угадывания (0.333), но далеко от полезного. Игрушка показывает механику, а не качество. Чтобы поднять accuracy, нужно не крутить температуру, а менять данные и ёмкость: сохранить порядок слов, убрать общие существительные из всех классов, добавить слоёв или эпох. Именно этим вы будете заниматься в реальном проекте, и именно поэтому глава 26 про данные, а не про модель.
+
+\section{Чем это отличается от Kev}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Часть
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Игрушка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Kev
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Токенизатор & посимвольный, \textasciitilde35 токенов & Qwen BPE, 248 077 токенов \\
+База & 2 слоя, 48 измерений & Qwen3.5, 4B/9B, 27B \\
+Обучение & всё с нуля & LoRA или full-weight SFT \\
+Маска & блочно-каузальная & packed для attention-only, rows для гибридов \\
+Голова & один вектор & \texttt{PointerHead} с температурой и несколькими границами \\
+Данные & 3 000 синтетических & десятки тысяч записей из публичных источников \\
+Сервер & нет & FastAPI, батчинг, prefix cache, CUDA graphs \\
+\end{longtable}
+
+Разница в масштабе огромна, но последовательность шагов одна. Если вы понимаете игрушку, вы понимаете, где в Kev что происходит и что означает каждая форма тензора.
+
+Есть и содержательное отличие: Kev читает не последний токен последовательности, а состояния на границах вариантов. В игрушке граница --- \texttt{\textless{}opt\textgreater{}} после текста варианта; в Kev --- делимитер после каждого варианта и \texttt{\textless{}decide\textgreater{}} в конце. Логика одна: решение принимается в заранее известных позициях, а не там, куда дошла генерация.
+
+\section{Что попробовать дальше}
+
+Игрушка специально оставлена недоведённой. Четыре направления, каждое учит чему-то про Kev:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Добавить четвёртый вариант \texttt{other}.} Посмотрите, как меняется accuracy и доля \texttt{other} на тесте. Это упражнение про полноту таксономии из главы 23.
+\item
+  \textbf{Убрать перемешивание вариантов.} Модель выучит позицию и покажет высокую accuracy на тесте, где порядок тот же. Это упражнение про permutation-инвариантность из главы 7.
+\item
+  \textbf{Сломать маску.} Разрешите вариантам видеть друг друга и сравните ответы. Разница покажет, зачем нужна изоляция.
+\item
+  \textbf{Обучить на 300 примерах вместо 3 000.} Найдите момент, когда accuracy на тесте падает, а на трейне остаётся высокой. Это переобучение, и с ним борются данными, а не температурой.
+\end{enumerate}
+
+\begin{kevcallout}{Практика}{practice}
+Прогоните игрушку с \texttt{torch.manual\_seed(0)} и без фиксации зёрен. Насколько разброс accuracy между запусками? Если больше нескольких процентов, одного запуска для вывода недостаточно.
+\end{kevcallout}
+
+\section{Почему не \texttt{{[}CLS{]}} и не последний токен}
+
+У модели есть три очевидных способа прочитать ответ, и игрушка использует третий.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Способ
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где читаем
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Проблема
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Последний токен & конец последовательности & несёт только последний вариант \\
+\texttt{{[}CLS{]}} / первый токен & начало & не видит варианты при каузальной маске \\
+Границы вариантов & после каждого варианта & нужна маска и явные маркеры \\
+\end{longtable}
+
+Первый способ работает, если ответ --- один токен в конце, как в генерации. Но у нас K вариантов, и последний токен видит только последний вариант; остальные для него --- прошлое, которое он может не удержать.
+
+Второй способ --- привычка из энкодеров. В BERT \texttt{{[}CLS{]}} стоит в конце (или в начале при двунаправленном внимании) и собирает информацию со всей последовательности. В каузальной модели первый токен не видит ничего впереди, поэтому \texttt{{[}CLS{]}} в начале бесполезен, а \texttt{{[}CLS{]}} в конце --- это тот же последний токен.
+
+Третий способ использует структуру задачи: мы заранее знаем, где заканчивается каждый вариант. Читаем ровно там, где решение уже сформировано, и получаем K векторов, по одному на вариант. Дальше их можно сравнить одной головой, потому что они находятся в одном пространстве.
+
+\begin{kevcallout}{Под капотом}{accent}
+Kev читает на делимитере после варианта и на \texttt{\textless{}decide\textgreater{}} в конце. Разные чекпоинты используют разные позиции, но принцип один: readout привязан к разметке последовательности, а не к «где-то в конце».
+\end{kevcallout}
+
+\section{Изоляция и порядок на игрушке}
+
+Две проверки, которые стоит прогнать на обученной модели, --- те же, что Kev прогоняет на своих отчётах.
+
+\textbf{Изоляция.} Возьмите запись с тремя вариантами. Прогоните её целиком, затем каждый вариант отдельно (state + один вариант + \texttt{\textless{}opt\textgreater{}}) и сравните вероятности после softmax по одному варианту. Если маска верна, распределение по трём вариантам в полном проходе должно совпадать с распределением, собранным из трёх одиночных проходов, с точностью до численного шума. Если не совпадает --- маска пропускает влияние между ветками.
+
+\textbf{Порядок.} Прогоните одну и ту же запись с шестью перестановками вариантов и сравните вероятности по именам. Идеальная модель даёт одинаковые числа; реальная --- нет. Разброс и есть permutation sensitivity. В игрушке он должен быть маленьким, потому что модель обучалась на перемешанных вариантах; у Kev он измеряется на отдельных отчётах и никогда не равен нулю.
+
+Эти две проверки не требуют меток: достаточно одной записи и нескольких прогонов. Поэтому их стоит делать до обучения, на случайной модели, чтобы убедиться, что код маски и перестановки вообще работает.
+
+\section{Как это соотносится с кодом Kev}
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Игрушка & Kev & Что общего \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{encode} & \texttt{model.encode} & state + варианты в одной записи \\
+\texttt{seg} & \texttt{branch\_mask} & сегменты и изоляция \\
+\texttt{k} & \texttt{decide\_idx} / \texttt{opt\_idx} & позиции чтения \\
+\texttt{head} & \texttt{PointerHead} & оценка вариантов, не генерация \\
+\texttt{probs} & \texttt{model.probs} & softmax с температурой \\
+\texttt{batch} & \texttt{forward\_rows\_batch} & батч записей \\
+\end{longtable}
+
+Разница в том, что Kev не строит последовательность вручную в каждом эксперименте: \texttt{encode} делает это по тем же правилам, что и сервер, а \texttt{to\_record} превращает запрос API в запись. Игрушка повторяет эту логику в 150 строках, чтобы было видно, откуда берутся формы и маски.
+
+Если вы поняли игрушку, дальше можно читать \texttt{kev/model.py} как её расширенную версию: тот же \texttt{encode}, та же идея сегментов, та же голова, только база предобучена и обёрнута в LoRA.
+
+\section{Если модель не учится}
+
+Игрушка маленькая, но грабли у неё те же, что у большой модели.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Симптом
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вероятная причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что проверить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Loss не падает & маска отрезала всё & напечатать \texttt{keep.sum()} по строкам \\
+Loss падает, accuracy ⅓ & метки не совпадают с порядком & \texttt{opts.index(label)} \\
+Train 1.0, test 0.33 & переобучение на шаблонах & больше данных, меньше \texttt{d} \\
+Вероятности всегда ⅓ & слишком большой \texttt{T} или мало шагов & логиты до softmax \\
+NaN в loss & lr слишком большой & уменьшить lr, проверить маску \\
+\end{longtable}
+
+Первая строка самая частая. Если маска accidentally запрещает токену смотреть на state, у модели не остаётся информации, и loss стоит на уровне \texttt{ln(K)}. Проверка простая: для первой записи напечатайте, сколько ключей доступно каждой границе. У границы должно быть не меньше длины state плюс длина своего варианта.
+
+Вторая строка --- про соответствие метки и порядка. Если варианты перемешали, а метку оставили старым индексом, модель учится случайности. В коде это одна строка \texttt{opts.index(label)}; в Kev это \texttt{keys.index(y)} в \texttt{materialize}. Ошибка тривиальная и очень дорогая.
+
+Третья строка --- про то, что синтетика обманчива. Если test собран из тех же шаблонов, accuracy 1.0 ничего не значит. Меняйте шаблоны, а не только существительные.
+
+Четвёртая --- про температуру. \texttt{T\ \textgreater{}\ 1} сглаживает распределение, и при большой температуре argmax может остаться, но вероятности станут близки к равномерным. Смотрите логиты, а не только softmax.
+
+Пятая --- про численную устойчивость. \texttt{-inf} в маске в fp32 безопасен, но если вы добавляете к нему что-то или используете fp16, может появиться NaN. В Kev маска строится в dtype модели и проверяется тестами на совпадение с eager-путём.
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  Ядро decision-модели --- последовательность, маска, состояния границ, pointer head и softmax.
+\item
+  State и варианты живут в одной последовательности, но в разных сегментах.
+\item
+  Блочно-каузальная маска даёт общий префикс и изолированные ветки.
+\item
+  Голова читает состояния на границах вариантов, а не последний токен.
+\item
+  Cross-entropy по вариантам --- обычная классификация, только варианты приходят из текста.
+\item
+  Перемешивание вариантов и слов --- дешёвая защита от выучивания позиции и шаблона.
+\item
+  Температура меняет NLL и ECE, но не argmax.
+\item
+  Масштаб меняет качество и стоимость, но не последовательность шагов.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Запустите скрипт на CPU и запишите accuracy, NLL и ECE до и после температуры. Сколько времени занял прогон?
+\item
+  Добавьте вариант \texttt{other} и 300 примеров, где ни один из трёх классов не подходит. Как изменилась матрица ошибок?
+\item
+  Уберите перемешивание вариантов в тесте, оставив его в обучении. Насколько вырастет accuracy и почему это обман?
+\item
+  Разрешите всем сегментам видеть друг друга (уберите \texttt{same} и \texttt{shared}). Сравните вероятности с исходными на десяти записях.
+\item
+  Уменьшите обучающий набор до 300 примеров. Постройте кривую accuracy на train и test по эпохам.
+\item
+  Поменяйте \texttt{d} с 48 на 16 и на 96. Как меняются параметры, время и accuracy?
+\item
+  Сделайте состояние длиннее 384 символов и посмотрите, что произойдёт с позиционным эмбеддингом. Как это связано с \texttt{MAX\_STATE} и \texttt{max\_len}?
+\item
+  Замените посимвольный токенизатор на разбиение по словам. Что станет с длиной последовательности и с качеством на опечатках?
+\end{enumerate}

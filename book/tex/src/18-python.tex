@@ -1,0 +1,481 @@
+Есть три способа говорить с Kev из Python, и выбирать между ними стоит осознанно. Официальный TypeSafe SDK даёт тот же код, что и для Jev, и минимум церемоний. Прямой HTTP даёт контроль над заголовками, таймаутами и ретраями. Локальный \texttt{Checkpoint} вообще не поднимает сервер и считает модель в своём процессе. Эта глава --- про все три, с примерами, которые можно запустить.
+
+Общее у них одно: на входе \texttt{state} и типизированные вопросы, на выходе вероятности по вариантам. Разница --- в том, где живёт модель, кто считает батч и как обрабатываются ошибки.
+
+\section{Три пути}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Путь
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что нужно
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Задержка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Когда выбирать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+TypeSafe SDK & \texttt{uv\ sync\ -\/-extra\ serve}, запущенный сервер & сеть + очередь & приложение, совместимое с Jev \\
+Прямой HTTP & \texttt{httpx} или \texttt{requests} & сеть + очередь & свой клиент, нестандартные ретраи \\
+Локальный \texttt{Checkpoint} & GPU/CPU и веса & без сети & офлайн-скрипты, отладка, батч-джобы \\
+\end{longtable}
+
+SDK и прямой HTTP --- это один и тот же сервер. Локальный путь --- другая точка входа: он загружает чекпоинт в процесс и вызывает \texttt{encode}/\texttt{probs} напрямую. Если вам нужен батчинг и prefix cache, берите сервер; если нужен один прогон на 10 000 записей без HTTP, локальный путь проще.
+
+\section{SDK: первый запрос}
+
+SDK входит в extra \texttt{serve}:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }sync\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve
+\end{Verbatim}
+\end{kevcodebox}
+
+Клиент создаётся с \texttt{base\_url} без \texttt{/v1} --- SDK сам добавляет путь:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typesafe\PYGZus{}sdk}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Choice}\PYG{p}{,} \PYG{n}{Noul}\PYG{p}{,} \PYG{n}{Score}\PYG{p}{,} \PYG{n}{TypeSafeClient}
+
+\PYG{k}{with} \PYG{n}{TypeSafeClient}\PYG{p}{(}\PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{as} \PYG{n}{client}\PYG{p}{:}
+    \PYG{n}{resp} \PYG{o}{=} \PYG{n}{client}\PYG{o}{.}\PYG{n}{system\PYGZus{}one}\PYG{p}{(}
+        \PYG{n}{state}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{document}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I was charged twice. Please fix this ASAP.}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{n}{questions}\PYG{o}{=}\PYG{p}{\PYGZob{}}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Noul}\PYG{p}{(}\PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is this ticket about billing?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{tone}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Choice}\PYG{p}{(}
+                \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{What is the customer}\PYG{l+s+s2}{\PYGZsq{}}\PYG{l+s+s2}{s tone?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{calm}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{None}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{frustrated}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{None}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{angry}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{None}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+            \PYG{p}{)}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Score}\PYG{p}{(}
+                \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{How urgent is this ticket?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{can wait}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{this week}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{today}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,}
+            \PYG{p}{)}\PYG{p}{,}
+        \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{p}{)}
+
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{resp}\PYG{o}{.}\PYG{n}{nouls}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{noul}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{resp}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{tone}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{resp}\PYG{o}{.}\PYG{n}{scores}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{urgency}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{o}{.}\PYG{n}{score}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{resp}\PYG{o}{.}\PYG{n}{request\PYGZus{}id}\PYG{p}{,} \PYG{n}{resp}\PYG{o}{.}\PYG{n}{usage}\PYG{o}{.}\PYG{n}{input\PYGZus{}tokens}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{api\_key="local"} --- не секрет: сервер без \texttt{KEV\_API\_KEY} открыт, но SDK всегда шлёт \texttt{Authorization:\ Bearer}, и с ключом это работает. Если сервер защищён, подставьте настоящий ключ.
+
+\texttt{model="kev-latest"} --- имя по умолчанию. Сервер обслуживает один чекпоинт; имя лишь эхо. Если вы привыкли, что \texttt{model} переключает модель, здесь это не так.
+
+\section{Как разобрать ответ SDK}
+
+Ответ SDK --- не сырой JSON. Он разложен по типам вопросов:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Атрибут
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что содержит
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{resp.nouls} & словарь \texttt{qid\ -\textgreater{}\ NoulAnswer} с полем \texttt{noul} \\
+\texttt{resp.choices} & словарь \texttt{qid\ -\textgreater{}\ ChoiceAnswer} с \texttt{choice}, \texttt{confidence}, \texttt{probabilities} \\
+\texttt{resp.scores} & словарь \texttt{qid\ -\textgreater{}\ ScoreAnswer} с \texttt{score}, \texttt{legend}, \texttt{probabilities}, \texttt{confidence} \\
+\texttt{resp.usage} & \texttt{input\_tokens}, \texttt{output\_tokens} \\
+\texttt{resp.request\_id} & значение \texttt{x-typesafe-request-id} \\
+\end{longtable}
+
+Это главная ловушка перехода с прямого HTTP: в JSON все ответы лежат в одном \texttt{answers}, а SDK раскладывает их по трём словарям. Если вы ищете \texttt{resp.answers{[}"tone"{]}{[}"choice"{]}}, вы его не найдёте.
+
+Ещё одна деталь: \texttt{NoulAnswer.noul} --- это \texttt{p(true)}, а \texttt{ChoiceAnswer.confidence} --- нормированная уверенность по формуле из главы 17. Не сравнивайте их напрямую.
+
+Список моделей:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{with} \PYG{n}{TypeSafeClient}\PYG{p}{(}\PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{as} \PYG{n}{client}\PYG{p}{:}
+    \PYG{n}{cards} \PYG{o}{=} \PYG{n}{client}\PYG{o}{.}\PYG{n}{models}\PYG{o}{.}\PYG{n}{list}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n}{models}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{p}{[}\PYG{p}{(}\PYG{n}{c}\PYG{o}{.}\PYG{n}{name}\PYG{p}{,} \PYG{n}{c}\PYG{o}{.}\PYG{n}{release\PYGZus{}date}\PYG{p}{)} \PYG{k}{for} \PYG{n}{c} \PYG{o+ow}{in} \PYG{n}{cards}\PYG{p}{]}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Карточка обязана иметь \texttt{name}, \texttt{description} и \texttt{release\_date}; \texttt{tests/test\_api.py::test\_sdk\_models} проверяет именно это. Если вы поднимаете свой прокси, не ломайте эти поля --- SDK их валидирует.
+
+\section{Асинхронный клиент}
+
+Для конкурентных запросов есть \texttt{AsyncTypeSafeClient}:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{asyncio}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typesafe\PYGZus{}sdk}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{AsyncTypeSafeClient}\PYG{p}{,} \PYG{n}{Noul}
+
+\PYG{k}{async} \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{main}\PYG{p}{(}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{async} \PYG{k}{with} \PYG{n}{AsyncTypeSafeClient}\PYG{p}{(}\PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{as} \PYG{n}{client}\PYG{p}{:}
+        \PYG{n}{tasks} \PYG{o}{=} \PYG{p}{[}
+            \PYG{n}{client}\PYG{o}{.}\PYG{n}{system\PYGZus{}one}\PYG{p}{(}\PYG{n}{state}\PYG{o}{=}\PYG{n}{text}\PYG{p}{,} \PYG{n}{questions}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Noul}\PYG{p}{(}\PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is this about billing?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+            \PYG{k}{for} \PYG{n}{text} \PYG{o+ow}{in} \PYG{n}{texts}
+        \PYG{p}{]}
+        \PYG{k}{return} \PYG{k}{await} \PYG{n}{asyncio}\PYG{o}{.}\PYG{n}{gather}\PYG{p}{(}\PYG{o}{*}\PYG{n}{tasks}\PYG{p}{)}
+
+\PYG{n}{results} \PYG{o}{=} \PYG{n}{asyncio}\PYG{o}{.}\PYG{n}{run}\PYG{p}{(}\PYG{n}{main}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Сервер принимает запросы в event loop и ставит их в очередь к одному потоку модели. Поэтому конкурентность ограничена не числом потоков FastAPI, а пропускной способностью GPU и размером батча (\texttt{MAX\_BATCH\ =\ 64}). Запускать 10 000 задач \texttt{gather} сразу бессмысленно: они создадут очередь, а не ускорят работу. Держите окно в 32--128 запросов и добавляйте новые по мере завершения.
+
+Для локального сервера на одной GPU оптимальное окно ближе к 64; для удалённого --- зависит от сети и от того, сколько запросов держит прокси. Измеряйте, а не угадывайте.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не вызывайте синхронный \texttt{TypeSafeClient} внутри \texttt{async\ def} без \texttt{asyncio.to\_thread}: он заблокирует event loop на всё время HTTP-запроса. И не создавайте новый клиент на каждый запрос --- соединения и пул переиспользуются, а контекстный менеджер закрывает их предсказуемо.
+\end{kevcallout}
+
+\section{Прямой HTTP}
+
+Если SDK не нужен, хватит \texttt{httpx}:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{httpx}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{decide}\PYG{p}{(}\PYG{n}{state}\PYG{p}{,} \PYG{n}{questions}\PYG{p}{,} \PYG{n}{base}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{key}\PYG{o}{=}\PYG{k+kc}{None}\PYG{p}{,} \PYG{n}{timeout}\PYG{o}{=}\PYG{l+m+mf}{30.0}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{headers} \PYG{o}{=} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{authorization}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Bearer }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{key}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}} \PYG{k}{if} \PYG{n}{key} \PYG{k}{else} \PYG{p}{\PYGZob{}}\PYG{p}{\PYGZcb{}}
+    \PYG{n}{r} \PYG{o}{=} \PYG{n}{httpx}\PYG{o}{.}\PYG{n}{post}\PYG{p}{(}
+        \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{base}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{/v1/systemone}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+        \PYG{n}{json}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{state}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{model}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{questions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{questions}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{n}{headers}\PYG{o}{=}\PYG{n}{headers}\PYG{p}{,}
+        \PYG{n}{timeout}\PYG{o}{=}\PYG{n}{timeout}\PYG{p}{,}
+    \PYG{p}{)}
+    \PYG{n}{r}\PYG{o}{.}\PYG{n}{raise\PYGZus{}for\PYGZus{}status}\PYG{p}{(}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{r}\PYG{o}{.}\PYG{n}{json}\PYG{p}{(}\PYG{p}{)}
+
+\PYG{n}{body} \PYG{o}{=} \PYG{n}{decide}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I was charged twice.}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instructions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is this about billing?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{body}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{answers}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Прямой путь даёт то, чего нет в SDK: свои заголовки, свои ретраи, свой разбор ошибок. Он же нужен, если вы говорите с не-TypeSafe эндпоинтом или хотите видеть \texttt{server-timing}.
+
+Ретраи:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{time}\PYG{o}{,}\PYG{+w}{ }\PYG{n+nn}{httpx}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{post\PYGZus{}with\PYGZus{}retry}\PYG{p}{(}\PYG{n}{url}\PYG{p}{,} \PYG{n}{payload}\PYG{p}{,} \PYG{n}{attempts}\PYG{o}{=}\PYG{l+m+mi}{4}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{for} \PYG{n}{i} \PYG{o+ow}{in} \PYG{n+nb}{range}\PYG{p}{(}\PYG{n}{attempts}\PYG{p}{)}\PYG{p}{:}
+        \PYG{k}{try}\PYG{p}{:}
+            \PYG{n}{r} \PYG{o}{=} \PYG{n}{httpx}\PYG{o}{.}\PYG{n}{post}\PYG{p}{(}\PYG{n}{url}\PYG{p}{,} \PYG{n}{json}\PYG{o}{=}\PYG{n}{payload}\PYG{p}{,} \PYG{n}{timeout}\PYG{o}{=}\PYG{l+m+mf}{30.0}\PYG{p}{)}
+            \PYG{k}{if} \PYG{n}{r}\PYG{o}{.}\PYG{n}{status\PYGZus{}code} \PYG{o+ow}{in} \PYG{p}{(}\PYG{l+m+mi}{500}\PYG{p}{,} \PYG{l+m+mi}{502}\PYG{p}{,} \PYG{l+m+mi}{503}\PYG{p}{,} \PYG{l+m+mi}{504}\PYG{p}{)}\PYG{p}{:}
+                \PYG{k}{raise} \PYG{n}{httpx}\PYG{o}{.}\PYG{n}{HTTPStatusError}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{retryable}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{request}\PYG{o}{=}\PYG{n}{r}\PYG{o}{.}\PYG{n}{request}\PYG{p}{,} \PYG{n}{response}\PYG{o}{=}\PYG{n}{r}\PYG{p}{)}
+            \PYG{n}{r}\PYG{o}{.}\PYG{n}{raise\PYGZus{}for\PYGZus{}status}\PYG{p}{(}\PYG{p}{)}
+            \PYG{k}{return} \PYG{n}{r}\PYG{o}{.}\PYG{n}{json}\PYG{p}{(}\PYG{p}{)}
+        \PYG{k}{except} \PYG{p}{(}\PYG{n}{httpx}\PYG{o}{.}\PYG{n}{TimeoutException}\PYG{p}{,} \PYG{n}{httpx}\PYG{o}{.}\PYG{n}{HTTPStatusError}\PYG{p}{)}\PYG{p}{:}
+            \PYG{k}{if} \PYG{n}{i} \PYG{o}{==} \PYG{n}{attempts} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1}\PYG{p}{:}
+                \PYG{k}{raise}
+            \PYG{n}{time}\PYG{o}{.}\PYG{n}{sleep}\PYG{p}{(}\PYG{l+m+mi}{2} \PYG{o}{*}\PYG{o}{*} \PYG{n}{i}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ретраить 401 и 422 бессмысленно: запрос не станет валидным от повторения. Ретраить 500/503 и таймауты --- можно, потому что \texttt{POST\ /v1/systemone} не имеет побочных эффектов. Добавьте джиттер, если клиентов много.
+
+\section{Локальный инференс без сервера}
+
+\texttt{Checkpoint.load} возвращает токенизатор и \texttt{DecisionModel}. Дальше можно вызвать \texttt{encode} и \texttt{probs} напрямую:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{api}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{SystemOneRequest}\PYG{p}{,} \PYG{n}{to\PYGZus{}record}\PYG{p}{,} \PYG{n}{to\PYGZus{}answers}
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{checkpoint}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Checkpoint}\PYG{p}{,} \PYG{n}{LoadOptions}
+
+\PYG{n}{ck} \PYG{o}{=} \PYG{n}{Checkpoint}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{jaredpalmer/kev\PYGZhy{}4b}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n}{tok}\PYG{p}{,} \PYG{n}{model} \PYG{o}{=} \PYG{n}{ck}\PYG{o}{.}\PYG{n}{load}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{LoadOptions}\PYG{o}{.}\PYG{n}{from\PYGZus{}env}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}   \PYG{c+c1}{\PYGZsh{} eval(), температура из head.pt}
+
+\PYG{n}{req} \PYG{o}{=} \PYG{n}{SystemOneRequest}\PYG{o}{.}\PYG{n}{model\PYGZus{}validate}\PYG{p}{(}\PYG{p}{\PYGZob{}}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{I was charged twice. Please fix this ASAP.}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+    \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{questions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{billing}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{noul}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instructions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Is this about billing?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{tone}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{type}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instructions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{What is the tone?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                 \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{criteria}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{calm}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{None}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{frustrated}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{None}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{angry}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{k+kc}{None}\PYG{p}{\PYGZcb{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+    \PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+\PYG{n}{rec}\PYG{p}{,} \PYG{n}{meta} \PYG{o}{=} \PYG{n}{to\PYGZus{}record}\PYG{p}{(}\PYG{n}{req}\PYG{p}{)}
+\PYG{n}{enc} \PYG{o}{=} \PYG{n}{model}\PYG{o}{.}\PYG{n}{encode}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{rec}\PYG{p}{)}
+\PYG{n}{probs} \PYG{o}{=} \PYG{p}{[}\PYG{n}{p}\PYG{o}{.}\PYG{n}{tolist}\PYG{p}{(}\PYG{p}{)} \PYG{k}{for} \PYG{n}{p} \PYG{o+ow}{in} \PYG{n}{model}\PYG{o}{.}\PYG{n}{probs}\PYG{p}{(}\PYG{n}{enc}\PYG{p}{)}\PYG{p}{]}
+\PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{to\PYGZus{}answers}\PYG{p}{(}\PYG{n}{probs}\PYG{p}{,} \PYG{n}{meta}\PYG{p}{)}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{model.probs} --- это \texttt{softmax} по логитам с температурой чекпоинта. \texttt{to\_answers} собирает ту же форму, что отдаёт сервер. Никакого HTTP, никакого FastAPI.
+
+Для нескольких записей можно вызвать \texttt{model.forward\_batch({[}enc1,\ enc2,\ ...{]})} и получить вложенные логиты, но помните: это одна packed- или row-форма, а не серверный батчинг с prefix cache. Для больших пакетов выгоднее поднять \texttt{kev.serve} и слать запросы туда.
+
+Локальный путь удобен для отладки: вы видите \texttt{enc{[}"decide\_idx"{]}}, \texttt{enc{[}"opt\_idx"{]}}, число токенов и можете сравнить с сервером. Но он требует, чтобы веса помещались в вашу машину. Kev-27B на ноутбуке не запустится; для него нужен сервер на 80 ГБ GPU.
+
+\section{Ошибки и таймауты}
+
+Три уровня ошибок:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Уровень
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Пример
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как обрабатывать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Транспорт & соединение отклонено, таймаут & ретрай с backoff \\
+HTTP & 401, 422, 503 & 401/422 --- не ретраить, 503 --- ретраить \\
+Приложение & \texttt{answers} нет нужного ключа & ошибка интеграции, не ретраить \\
+\end{longtable}
+
+SDK пробрасывает ошибки транспорта и HTTP; ловите их на границе своего кода и превращайте в понятный результат. Не глотайте исключение и не возвращайте \texttt{None}: для decision-модели «нет ответа» --- это отдельное состояние, которое вызывающий код должен обработать явно.
+
+Таймаут ставьте больше худшей задержки модели. Для Kev-0.8B на L4 это десятки миллисекунд, для Kev-27B на H200 с длинным state --- сотни. Сеть добавляет ещё десятки миллисекунд. Таймаут в 5 секунд обычно достаточен; таймаут в 200 мс будет срабатывать на батчах.
+
+Помните: \texttt{latency\_ms} в ответе не включает очередь. Если клиент ждёт дольше, смотрите \texttt{server-timing} и \texttt{queued} из \texttt{/v1/models}. За прокси добавьте к таймауту время на TLS и повторное чтение тела: HTTP/1.1 с \texttt{Connection:\ close} на каждом запросе может удвоить задержку на ровном месте. Держите соединения живыми (\texttt{httpx.Client} вместо \texttt{httpx.post} на каждый вызов) и не открывайте TLS заново для каждого тикета.
+
+\section{Пакетная обработка}
+
+Для офлайн-прогона есть два подхода.
+
+\textbf{Через \texttt{RemotePredictor}.} Он уже умеет ретраи, backoff и конкурентность:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{predictors}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{RemotePredictor}
+
+\PYG{n}{predictor} \PYG{o}{=} \PYG{n}{RemotePredictor}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{concurrency}\PYG{o}{=}\PYG{l+m+mi}{32}\PYG{p}{)}
+\PYG{n}{result} \PYG{o}{=} \PYG{n}{predictor}\PYG{p}{(}\PYG{n}{record}\PYG{p}{)}   \PYG{c+c1}{\PYGZsh{} record — внутренняя запись с метками, не SystemOneRequest}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{RemotePredictor} --- часть \texttt{kev.benchmark}, а не общего SDK. Он принимает labelled record, кладёт \texttt{concurrency} запросов в полёт и возвращает вероятности в форме, ожидаемой бенчмарком. Если вы scoring-ите свой датасет, это самый короткий путь.
+
+\textbf{Через \texttt{asyncio.gather} с окном.} Разбейте список на порции по 64--128, дождитесь каждой и только потом берите следующую. Это ограничивает память и не создаёт лавину задач.
+
+Для локального батча без сервера используйте \texttt{forward\_batch}, но следите за \texttt{max\_packed}: packed-маска растёт как \texttt{L²}, и на сотнях вопросов память кончится раньше, чем GPU успеет что-то посчитать.
+
+\section{Усреднение по порядку вариантов}
+
+Если ответ чувствителен к порядку, можно усреднить по ротациям. В бенчмарке это делает \texttt{RotationAveraged}:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{kev}\PYG{n+nn}{.}\PYG{n+nn}{predictors}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{LocalPredictor}\PYG{p}{,} \PYG{n}{RotationAveraged}
+
+\PYG{n}{base} \PYG{o}{=} \PYG{n}{LocalPredictor}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{jaredpalmer/kev\PYGZhy{}4b}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{cuda}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)}
+\PYG{n}{avg} \PYG{o}{=} \PYG{n}{RotationAveraged}\PYG{p}{(}\PYG{n}{base}\PYG{p}{,} \PYG{n}{rotations}\PYG{o}{=}\PYG{l+m+mi}{4}\PYG{p}{)}
+\PYG{n}{result} \PYG{o}{=} \PYG{n}{avg}\PYG{p}{(}\PYG{n}{record}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{RotationAveraged} прогоняет первые \texttt{rotations} циклических сдвигов каждого Choice-вопроса и усредняет логиты по ключам. Noul и Score не трогаются: их порядок --- часть смысла. Стоимость --- \texttt{rotations} проходов на запись.
+
+В приложении с сервером тот же эффект даёт \texttt{/v1/systemone/permute}, но он перемешивает случайно, а не циклически, и возвращает прогоны, а не усреднённый ответ. Усреднять придётся вам.
+
+\begin{kevcallout}{Практика}{practice}
+Прежде чем включать ротации в прод, измерьте \texttt{spread} на своих вопросах. Если он меньше 0.01, платить за N проходов нечем. Если больше 0.1, проблема не в порядке, а в данных или в модели.
+\end{kevcallout}
+
+\section{Что SDK шлёт на самом деле}
+
+Полезно один раз увидеть провод. SDK превращает объекты \texttt{Noul}, \texttt{Choice}, \texttt{Score} в тот же JSON, который вы написали бы руками:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Объект SDK
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Поле \texttt{type}
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+\texttt{criteria}
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{Noul(instructions=...,\ criteria=\{...\})} & \texttt{noul} & словарь \texttt{false}/\texttt{true} или отсутствует \\
+\texttt{Choice(instructions=...,\ criteria=\{"a":\ None\})} & \texttt{choice} & словарь имя → описание или \texttt{None} \\
+\texttt{Score(instructions=...,\ criteria={[}"low",\ "high"{]})} & \texttt{score} & список уровней по порядку \\
+\end{longtable}
+
+\texttt{state} сериализуется как есть: строка остаётся строкой, словарь --- объектом. Дальше SDK делает \texttt{POST\ \{base\_url\}/v1/systemone}, добавляет \texttt{Authorization}, если задан ключ, и разбирает \texttt{answers} по типам.
+
+Если ответ неожиданный, перехватите запрос. Самый простой способ --- \texttt{httpx} event hook:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{httpx}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{show}\PYG{p}{(}\PYG{n}{request}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n+nb}{print}\PYG{p}{(}\PYG{n}{request}\PYG{o}{.}\PYG{n}{method}\PYG{p}{,} \PYG{n}{request}\PYG{o}{.}\PYG{n}{url}\PYG{p}{,} \PYG{n}{request}\PYG{o}{.}\PYG{n}{content}\PYG{o}{.}\PYG{n}{decode}\PYG{p}{(}\PYG{p}{)}\PYG{p}{)}
+
+\PYG{k}{with} \PYG{n}{TypeSafeClient}\PYG{p}{(}\PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                    \PYG{n}{http\PYGZus{}client}\PYG{o}{=}\PYG{n}{httpx}\PYG{o}{.}\PYG{n}{Client}\PYG{p}{(}\PYG{n}{event\PYGZus{}hooks}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{request}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{n}{show}\PYG{p}{]}\PYG{p}{\PYGZcb{}}\PYG{p}{)}\PYG{p}{)} \PYG{k}{as} \PYG{n}{client}\PYG{p}{:}
+    \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}
+\end{Verbatim}
+\end{kevcodebox}
+
+Параметр \texttt{http\_client} может отличаться в версии SDK; если его нет, поднимите локальный прокси или сравните с \texttt{curl} из главы 17. Смысл один: убедиться, что уходит именно тот JSON, а не «примерно тот».
+
+Версия SDK зафиксирована в \texttt{uv.lock}. Обновление SDK без обновления сервера может изменить разбор ответа; контрактные тесты из 18.12 ловят это раньше продакшена.
+
+\section{Локальный или серверный батч}
+
+Сервер выигрывает, когда у вас много вопросов об одном state. Prefix cache хранит до четырёх состояний (по умолчанию), и повторный запрос платит только за строки вопросов. Локальный \texttt{Checkpoint} такого кэша не имеет: каждый вызов \texttt{encode} + \texttt{probs} считает state заново.
+
+Локальный путь выигрывает, когда записей мало и они короткие: нет HTTP, нет очереди, нет сериализации. Для скрипта, который раз в сутки проверяет 50 тикетов, разница несущественна. Для потока в сотни запросов в секунду сервер обязателен.
+
+Есть и третий вариант: \texttt{forward\_batch} на списке записей. Он собирает packed-форму и считает все вопросы за один проход, но маска растёт как \texttt{L²}, а prefix cache не используется. На десяти коротких записях это быстро; на сотне длинных --- упрётся в память.
+
+Практическое правило: если вы измеряете throughput, измеряйте на своём распределении длин и числа вопросов. Один короткий запрос в бенчмарке ничего не говорит о нагрузке с документами на 2 200 токенов и шестью вопросами.
+
+\section{Как тестировать интеграцию}
+
+Минимальный набор тестов не требует GPU, если у вас есть запущенный сервер:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Контракт.} \texttt{GET\ /v1/models} возвращает \texttt{kev-latest} и \texttt{jev-latest}, у каждой карточки есть \texttt{name}, \texttt{description}, \texttt{release\_date}.
+\item
+  \textbf{Типы.} Noul возвращает \texttt{noul} в \texttt{{[}0,\ 1{]}}; Choice --- ключ из \texttt{criteria}; Score --- число в диапазоне уровней.
+\item
+  \textbf{Авторизация.} С неверным ключом --- 401; без ключа при заданном \texttt{KEV\_API\_KEY} --- тоже 401.
+\item
+  \textbf{Контекст.} State длиннее лимита --- 422, а не 500.
+\item
+  \textbf{Идемпотентность.} Два одинаковых запроса дают одинаковый argmax.
+\item
+  \textbf{Изоляция.} Ответ на вопрос в компании соседей совпадает с ответом в одиночку в пределах допуска (в \texttt{tests/test\_api.py} это 0.011).
+\item
+  \textbf{Golden set.} 20--50 ваших state с зафиксированными ответами; сравнивайте вероятности с допуском, а не на равенство.
+\end{enumerate}
+
+Седьмой пункт важнее остальных. Он ловит смену чекпоинта, температуры, dtype и backend. Без него вы узнаете об изменении только от пользователей.
+
+Для юнит-тестов без сервера подмените HTTP-клиент заглушкой, которая возвращает заранее записанный JSON. Это проверяет разбор ответа, но не модель. Контрактные тесты с живым сервером --- отдельный набор, который запускается перед релизом.
+
+\section{Что выбрать}
+
+\begin{longtable}[]{@{}ll@{}}
+\toprule\noalign{}
+Сценарий & Путь \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Приложение уже говорит с Jev & SDK, меняется только \texttt{base\_url} \\
+Нужны свои ретраи и метрики & прямой HTTP \\
+Офлайн-скрипт на одной машине & \texttt{Checkpoint} + \texttt{encode}/\texttt{probs} \\
+Батч на 100 000 записей & сервер + \texttt{RemotePredictor} \\
+Проверка порядка вариантов & \texttt{RotationAveraged} или \texttt{/permute} \\
+Нет GPU & удалённый сервер, SDK или HTTP \\
+\end{longtable}
+
+Общее правило: SDK --- для приложений, HTTP --- для инфраструктуры, \texttt{Checkpoint} --- для исследований. Не смешивайте их в одном слое без причины.
+
+\section{Чек-лист}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \texttt{base\_url} --- корень без \texttt{/v1}.
+\item
+  \texttt{model} --- эхо, а не переключатель.
+\item
+  Разбирайте \texttt{resp.nouls}/\texttt{choices}/\texttt{scores}, а не \texttt{resp.answers}.
+\item
+  Ставьте таймаут больше худшей задержки и обрабатывайте его отдельно.
+\item
+  Ретрайте 5xx и таймауты, не ретрайте 401/422.
+\item
+  Ограничивайте конкурентность окном, а не \texttt{gather} на весь датасет.
+\item
+  Для локального пути проверяйте \texttt{max\_packed} и устройство.
+\item
+  Фиксируйте версию чекпоинта и температуру в логах.
+\end{enumerate}
+
+\section{Учёт токенов и стоимости}
+
+\texttt{usage.input\_tokens} --- это длина закодированной записи: state плюс все ветки вопросов в одной packed-форме. \texttt{usage.output\_tokens} --- длина сериализованного JSON ответа, а не сгенерированный текст. У decision-модели генерации нет, поэтому «выходные токены» --- это оценка размера ответа, а не работа модели.
+
+Из этого следуют две неочевидности. Во-первых, при попадании в prefix cache сервер реально считает меньше, чем показывает \texttt{input\_tokens}: state переиспользуется. Поле не отражает экономию, это оценка «сколько токенов в запросе», а не «сколько потрачено». Во-вторых, при row-форме state может пересчитываться иначе, чем в packed; \texttt{input\_tokens} остаётся длиной записи, а не суммой всех строк.
+
+Для локального пути те же числа даёт \texttt{len(enc{[}"ids"{]})}. Стоимость считайте по GPU-часам, как в главе 8, а \texttt{input\_tokens} используйте только для сравнения запросов между собой или для оценки API-цены, если вы маппите Kev на токенную тарификацию.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не публикуйте \texttt{output\_tokens} как «сгенерировано токенов» и не сравнивайте его с генеративной моделью. Это длина JSON, и она зависит от длины имён ключей. Для биллинга это нормально; для сравнения моделей --- бессмысленно.
+\end{kevcallout}
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  SDK, прямой HTTP и локальный \texttt{Checkpoint} --- три точки входа к одной модели.
+\item
+  SDK раскладывает ответ по \texttt{nouls}, \texttt{choices}, \texttt{scores}; сырой JSON --- по \texttt{answers}.
+\item
+  \texttt{base\_url} без \texttt{/v1}; \texttt{model} --- эхо, один чекпоинт на процесс.
+\item
+  Асинхронный клиент помогает только в пределах пропускной способности GPU; окно важнее числа задач.
+\item
+  Прямой HTTP нужен для своих ретраев и заголовков; 422 не ретраится.
+\item
+  Локальный путь не поднимает сервер, но требует веса и устройство.
+\item
+  \texttt{RemotePredictor} и \texttt{RotationAveraged} --- готовые инструменты для батча и порядка вариантов.
+\item
+  Фиксируйте чекпоинт и температуру, иначе «вчера отвечало иначе» невоспроизводимо.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Повторите первый запрос через SDK и через \texttt{httpx}. Сравните тела ответов и заголовки.
+\item
+  Разберите ответ SDK: выведите \texttt{resp.nouls}, \texttt{resp.choices}, \texttt{resp.scores} и объясните, почему нельзя обратиться к \texttt{resp.answers}.
+\item
+  Запустите 100 асинхронных запросов с окном 8 и с окном 64. Сравните общее время и \texttt{latency\_ms}.
+\item
+  Вызовите локальный \texttt{Checkpoint} на трёх записях и сравните ответы с сервером на тех же state. Где расхождение больше --- на коротких или длинных?
+\item
+  Спровоцируйте 422 (state длиннее лимита) через прямой HTTP и через SDK. Как выглядит ошибка в каждом случае?
+\item
+  Настройте \texttt{RemotePredictor} с \texttt{concurrency=1} и \texttt{concurrency=16} на 50 записях. Во сколько раз отличается время?
+\item
+  Включите \texttt{RotationAveraged(rotations=4)} и сравните ответы с одиночным проходом. На каких вопросах порядок влияет сильнее?
+\item
+  Напишите обёртку, которая возвращает \texttt{None} при таймауте и логирует \texttt{request\_id}. Почему это лучше, чем молчаливый ретрай без ограничения?
+\end{enumerate}

@@ -1,0 +1,234 @@
+Гипотеза звучит просто: «новая аугментация поднимет точность маршрутизации». Вы запускаете обучение, смотрите на одно число, оно выше прежнего, и через неделю в команде уже никто не может повторить результат. Датасет успел обновиться, базовая модель скачалась другой ревизией, код оценки поменялся вместе с веткой, а тестовая партиция была прочитана дважды --- сначала «просто посмотреть», потом «для отчёта». Проблема здесь не в модели. Проблема в том, что эксперимент не был зарегистрирован как эксперимент.
+
+Research harness в Kev --- это три уровня протокола. \texttt{suite} отвечает на вопрос «на каких замороженных данных». \texttt{kev.experiment} --- «какие конфигурации сравнивались и при каких условиях». \texttt{kev.rounds} --- «какой кандидат выбирается, по какому правилу и когда». Ни один уровень не заменяет дисциплину, но вместе они оставляют след, по которому результат можно проверить.
+
+\section{Три уровня и один артефакт на каждом}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Уровень
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вопрос
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Артефакт
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{suite} & на каких данных и в каком контексте & \texttt{manifest.json} и замороженные партиции \\
+study (\texttt{kev.experiment}) & какие конфигурации и что показали & каталог trial с \texttt{provenance.json}, \texttt{result.json}, \texttt{results.jsonl} \\
+round (\texttt{kev.rounds}) & какой кандидат и по какому правилу & \texttt{experiments/rounds/r\textless{}N\textgreater{}.json}, read-out и verdict \\
+\end{longtable}
+
+Разделение важно потому, что у каждого уровня своя цена ошибки. Испорченный suite делает бессмысленными все прогоны сразу. Незаписанный study нельзя сравнить с родителем. Незарегистрированный round позволяет задним числом выбрать удобный критерий --- и тогда любое число можно объявить победой.
+
+\section{Suite: данные, которые нельзя менять}
+
+Suite лежит в \texttt{evals/\textless{}версия\textgreater{}/\textless{}имя\textgreater{}/}. Внутри --- \texttt{manifest.json} и JSONL-файлы партиций \texttt{train}, \texttt{calibration}, \texttt{development}, \texttt{test}. Манифест фиксирует ревизии базовых моделей, список trainable-источников, holdout-источники, контекст допуска и sha256 каждого файла. \texttt{kev.suite.load\_split} достаёт партицию из локального каталога или из Hub-зеркала \texttt{jaredpalmer/kev-suites}, сверяет хеш и только потом отдаёт записи.
+
+Замороженный файл не меняется никогда. Если нужна новая разметка, новый источник или исправленная запись --- это новая версия suite, а не правка старой. Иначе вчерашний \texttt{report.json} перестаёт означать то, что означал: тот же путь, но другие строки.
+
+Дисциплина партиций тоже часть контракта. \texttt{development} выбирает: на нём сравнивают кандидатов и смотрят ошибки. \texttt{test} читается один раз для кандидата, который уже прошёл зарегистрированное правило; повторное чтение превращает его в ещё один development. \texttt{validate\_training} проверяет, что в train не попали eval-only источники --- \texttt{breadth-v1}, \texttt{transfer-*}, \texttt{documents-v2}, \texttt{external/*}. Это не бюрократия: утечка eval-данных в обучение поднимает все метрики и обнуляет смысл отчёта.
+
+У suite есть и контекст допуска. Запись обязана кодироваться без усечения в пределах \texttt{max\_state}, \texttt{max\_branch}, \texttt{max\_packed}; \texttt{kev.model.fits} проверяет это на токенизаторах всех закреплённых баз. Поэтому «длинный» suite --- это не набор строк произвольной длины, а данные, для которых заранее известно, что модель их увидит целиком.
+
+\section{Study: план, allowlist и ворота}
+
+Study --- это JSON-план из одного до восьми trial. Trial задаёт только разрешённые параметры обучения и базу:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{[}
+\PYG{+w}{  }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}base\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Qwen/Qwen3.8\PYGZhy{}27B\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}base\PYGZus{}revision\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}full\PYGZus{}ft\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}weights\PYGZus{}dtype\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}bf16\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}dtype\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}bf16\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}shared\PYGZus{}prefix\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}length\PYGZus{}sort\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}batch\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{8}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}accum\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{2}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}max\PYGZus{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{7552}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}epochs\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}head\PYGZus{}lr\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.0001}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}lr\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{2e\PYGZhy{}06}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}p\PYGZus{}none\PYGZus{}pair\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{0.25}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{]}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это фрагмент \texttt{experiments/round19/lr2e6.json}. План не содержит кода и не может содержать произвольный shell. \texttt{kev.experiment.validated\_trial} сверяет каждое поле с \texttt{DEFAULTS}, \texttt{RANGES}, \texttt{CHOICES} и \texttt{OPTIONAL\_INTS}; неизвестный ключ, выход за диапазон, \texttt{full\_ft} без \texttt{bf16}, \texttt{save\_every\_steps} без full-weight или база без закреплённой ревизии отклоняются до запуска. Ограничение выглядит скучно, но именно оно делает сравнение сравнением: два trial отличаются параметром, который вы назвали, а не случайной правкой в скрипте.
+
+Дальше \texttt{execute\_trial} проходит один и тот же путь: обучает на \texttt{train}, подгоняет \texttt{temperature} на \texttt{calibration} по raw-logit NLL, считает \texttt{development}, прогоняет механические проверки и, если задан \texttt{-\/-transfer}, читает development внедоменного suite. Locked test здесь не читается вообще. В \texttt{provenance.json} попадают хеш конфигурации, хеш манифеста suite, хеши исходников, git-коммит, платформа, версия torch, устройство и GPU. Перед записью результата runner ещё раз сверяет исходники и манифест: если они изменились во время прогона, результат не ранжируется.
+
+\begin{kevcallout}{Под капотом}{accent}
+\texttt{source\_hashes()} берёт все \texttt{kev/*.py}, \texttt{uv.lock}, \texttt{pyproject.toml} и \texttt{modal\_app.py}. Это грубее, чем «хеш модели», и специально: число в отчёте зависит не только от весов, но и от кода оценки. Если изменился \texttt{kev/metrics.py}, старый результат уже не обязан совпадать с новым.
+\end{kevcallout}
+
+Ворота study --- исследовательские, а не релизные. \texttt{gate\_report} проверяет полное покрытие, изоляцию и упаковку, отсутствие регрессии по задачам и вариантам, рост flip rate при перестановках, качество held-out пар, долю уверенных ошибок на transfer и ухудшение accuracy/Brier вне домена. Порог изоляции --- \texttt{0.001}; регрессия задачи и варианта --- \texttt{0.05}; рост перестановочных flips --- \texttt{0.05}; held-out пары --- не ниже \texttt{0.7}; уверенные ошибки --- не выше \texttt{0.1}; transfer accuracy --- не хуже \texttt{0.02}, Brier --- не хуже \texttt{0.02}. В \texttt{result.json} при этом всегда стоит \texttt{promotable:\ false} и \texttt{test\_evaluated:\ false}. Прохождение ворот означает лишь, что кандидата можно нести на locked test, а не что его можно публиковать.
+
+\texttt{aggregate} ранжирует готовые trial: первый non-legacy trial становится baseline для своей пары \texttt{(base,\ seed)}, остальные получают \texttt{paired\_bootstrap} против него и строку в \texttt{results.jsonl}. Кандидатом для locked test считается trial, у которого прошли ворота и верхняя граница 95\% интервала парной разницы ниже нуля. Это всё ещё не решение о выпуске: решение принимает зарегистрированный round.
+
+У study есть две операции восстановления. \texttt{-\/-resume} досчитывает оценку trial, у которого есть checkpoint, но нет \texttt{result.json}, и отказывается, если изменился suite или файл оценщика. Для full-weight trial он продолжает обучение с последнего resume point; \texttt{RESUME\_MINUTES\ =\ 60} задаёт интервал записи. \texttt{-\/-wait-pid} ставит study в очередь за уже идущим процессом, а \texttt{runs/.research.lock} не даёт двум runner-ам одновременно занять GPU. Это практическая часть воспроизводимости: на одной машине не должно быть двух конкурирующих обучений.
+
+\section{Round: правило до результата}
+
+Round --- это не «ещё один study». Это зарегистрированный контракт, в котором заранее сказано, какие study запускаются, какие reads считаются, с какими родителями сравнивается кандидат и по какому правилу он выбирается. Спецификация лежит в \texttt{experiments/rounds/r\textless{}N\textgreater{}.json} и коммитится до любого обучения или чтения. Время этого коммита и есть время регистрации.
+
+Схема спецификации держит шесть групп:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что задаёт
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{studies} & план, suite, transfer, GPU, timeout, budget каждого study \\
+\texttt{reads} & тег чтения → suite, флаги или отдельный entrypoint \\
+\texttt{parents} & trial, checkpoint и готовые reads родителя \\
+\texttt{arms} & trial кандидата и его родитель; \texttt{select:\ false} для атрибуции \\
+\texttt{rule} & панели, метрики, критерии и порядок ранжирования \\
+\texttt{confirm} & стадии подтверждения: \texttt{tests}, \texttt{locked} и их критерии \\
+\end{longtable}
+
+Вот сокращённый фрагмент живого \texttt{r19.json}:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}round\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{19}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}studies\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}r19\PYGZhy{}27b\PYGZhy{}lr2e6\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}plan\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}experiments/round19/lr2e6.json\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}suite\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}evals/sft\PYGZhy{}v1\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}transfer\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}evals/v4/transfer\PYGZhy{}v4\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}gpu\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}H200:8\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}timeout\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{28800}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}budget\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{988}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}arms\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}27b\PYGZhy{}lr2e6\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}trial\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}runs/r19\PYGZhy{}27b\PYGZhy{}lr2e6/00\PYGZhy{}trial\PYGZhy{}0\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}parent\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}27b\PYGZdq{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}rule\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}1\PYGZus{}breadth\PYGZus{}lower\PYGZus{}above\PYGZus{}0\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}left\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}breadth.acc.lower\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}op\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}\PYGZgt{}\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}right\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{0}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}2\PYGZus{}short\PYGZus{}acc\PYGZus{}lower\PYGZus{}at\PYGZus{}least\PYGZus{}minus\PYGZus{}2pp\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nt}{\PYGZdq{}left\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}short.acc.lower\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}op\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}\PYGZgt{}=\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}right\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mf}{\PYGZhy{}0.02}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}rank\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[\PYGZob{}}\PYG{n+nt}{\PYGZdq{}by\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}breadth.acc.delta\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev.acc.delta\PYGZdq{}}\PYG{p}{],}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}order\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}desc\PYGZdq{}}\PYG{p}{\PYGZcb{}]}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Критерий --- это не фраза «кандидат не хуже», а путь, оператор и граница. \texttt{breadth.acc.lower} означает нижнюю границу 95\% интервала парной разницы на панели breadth; \texttt{short.acc.lower\ \textgreater{}=\ -0.02} --- что кандидат не теряет больше двух процентных пунктов. Такие критерии проверяемы машиной, и их нельзя переформулировать после того, как вы увидели числа.
+
+Бюджет в спецификации --- тоже часть правила. \texttt{\$988} для \texttt{r19-27b-lr2e6} --- это верхняя граница стоимости study на восьми H200 с таймаутом 28 800 секунд; \texttt{validate} проверяет, что бюджет не ниже admission-границы, а \texttt{launch} не даст превысить его незаметно. Attribution-арм с \texttt{select:\ false} обучается и измеряется, но никогда не выбирается: он нужен, чтобы понять, откуда взялся эффект, а не чтобы стать релизом.
+
+\section{Жизненный цикл round}
+
+У round шесть команд, и у каждой одна задача.
+
+\texttt{validate} проверяет структуру спецификации, наличие suite и планов, соответствие планов манифестам и бюджетам. Для архивного round он не падает, а возвращает два списка: \texttt{problems} и \texttt{archived}. Второй называет то, чего нет в текущем checkout, --- планы и reads, оставшиеся на теге.
+
+\texttt{launch} запускает study. \texttt{watch} опрашивает запущенные trial, пишет состояние в \texttt{runs/\textless{}study\textgreater{}.watch.json}, вытягивает завершённые study и один раз запускает чтения каждого арма. Намерение запуска пишется до самого запуска, а per-arm lock не даёт двум watcher-ам сделать это дважды. Между запусками чтений выдерживается \texttt{STAGGER\ =\ 60} секунд: Modal не любит слишком частые создания приложений. Сетевые ошибки watcher повторяет; ошибка самого trial помечается \texttt{failed} и не перезапускается вслепую.
+
+\texttt{launch-reads} --- отдельный вход для случая, когда чтения нужно запустить вручную. \texttt{readout} собирает готовые reads в \texttt{runs/r\textless{}N\textgreater{}-readout/round\textless{}N\textgreater{}.json}: панели, дельты, интервалы, критерии и выбор кандидата. \texttt{confirm\ -\/-stage\ \textless{}s\textgreater{}} берёт выбранного кандидата и его родителя, читает соответствующую стадию и пишет вердикт в \texttt{runs/r\textless{}N\textgreater{}-verdict/\textless{}size\textgreater{}-\textless{}s\textgreater{}.json}.
+
+Парный read всегда один и тот же: \texttt{kev.rounds.paired} вызывает \texttt{kev.metrics.paired\_bootstrap} с 2 000 ресэмплов, seed 0 и micro-агрегацией. Это зарегистрированное правило с round 5, а не настройка, которую можно подкрутить под результат. Поэтому read-out воспроизводим: \texttt{tests/test\_rounds.py} заново считает read-out и verdict по сохранённым строкам и сравнивает числа с закоммиченными отчётами.
+
+\section{Autoresearch и архив}
+
+\texttt{kev.autoresearch\ session} запускает зарегистрированные round до read-out под потолком расходов: \texttt{-\/-spend-start} задаёт уже потраченное, \texttt{-\/-spend-cap} --- предел. Сессия не подтверждает релиз никогда. Она может запустить study, дождаться чтений и напечатать следующую команду для \texttt{confirm}, но само решение остаётся за человеком. Это разделение не случайно: unattended-процесс не должен выбирать кандидата на основании чисел, которые он же и собрал.
+
+Сессия пишет журнал в \texttt{runs/autoresearch-sessions.jsonl}. Если следующий round не помещается в остаток бюджета, она останавливается и говорит, сколько потрачено. Кроме \texttt{session}, у модуля есть \texttt{leaderboard}, \texttt{release-check} и \texttt{compare} --- вспомогательные чтения, а не замена round.
+
+Round 5--18 не лежат на main целиком. Их планы, reads и per-round скрипты сохранены на теге \texttt{research-archive-2026-09-24}, а в спецификациях стоит поле \texttt{"archive"}. \texttt{validate} перечисляет отсутствующие файлы, а \texttt{launch}, \texttt{watch} и \texttt{launch-reads} отказываются запускать архивный round: это запись, а не кандидат на повторный запуск. Round 19 --- живой round на main.
+
+Чтобы прогнать проверки архива, укажите \texttt{KEV\_ROUNDS\_ROOT} на checkout с сохранёнными строками:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+git\PYG{+w}{ }worktree\PYG{+w}{ }add\PYG{+w}{ }/tmp/kev\PYGZhy{}archive\PYG{+w}{ }research\PYGZhy{}archive\PYGZhy{}2026\PYGZhy{}09\PYGZhy{}24
+\PYG{n+nv}{KEV\PYGZus{}ROUNDS\PYGZus{}ROOT}\PYG{o}{=}/tmp/kev\PYGZhy{}archive\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }pytest\PYG{+w}{ }tests/test\PYGZus{}rounds.py\PYG{+w}{ }\PYGZhy{}q
+\end{Verbatim}
+\end{kevcodebox}
+
+Без этой переменной выполняются только те проверки, для которых строки есть на main: read-out round 5 и locked verdict round 15. Остальные корректно пропускаются, а не падают.
+
+\begin{kevcallout}{Ловушка}{trap}
+«Архивный» не значит «неверный». Числа архивного round остаются опубликованными, если они воспроизводятся по сохранённым строкам. Но запустить такой round заново нельзя: его план и suite могут отсутствовать в текущем checkout, а \texttt{launch} откажется работать. Для нового вопроса нужен новый round с новой спецификацией, а не правка старой.
+\end{kevcallout}
+
+\section{Почему регистрация раньше результата}
+
+Соблазн обратного порядка понятен: сначала посмотреть, что получилось, потом записать критерий, который это «объясняет». Так рождаются отчёты, где победитель всегда находится. Harness закрывает три лазейки.
+
+Первая --- степени свободы. В спецификации заранее перечислены study, reads, родители и панели. Если после результата добавить ещё один suite или ещё одну метрику, это уже другой round, и его нужно регистрировать отдельно.
+
+Вторая --- test-once. Locked test читается только после того, как development-правило пройдено, и только для одного кандидата. Если прочитать его дважды, второй результат уже нельзя считать независимой проверкой: вы видели первый.
+
+Третья --- разделение выбора и подтверждения. \texttt{rule} выбирает кандидата на development-панелях; \texttt{confirm} проверяет его на новых данных. Один и тот же набор строк не может быть и тем, кто выбирает, и тем, кто подтверждает. Именно поэтому в спецификации есть отдельные стадии \texttt{tests} и \texttt{locked}, а не один общий «финальный» отчёт.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 2\tabcolsep) * \real{0.5000}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Можно до результата
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Нельзя после результата
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+зарегистрировать критерий и границу & добавить критерий, который «лучше описывает» найденный эффект \\
+выбрать панель и метрику & поменять панель, увидев дельту \\
+прочитать development & прочитать locked test второй раз \\
+записать attribution-арм & выбрать attribution-арм вместо основного \\
+\end{longtable}
+
+Негативный результат здесь так же ценен, как позитивный. Если кандидат не прошёл критерий, read-out фиксирует это с той же полнотой: какой арм, какая панель, какая граница, какой интервал. Следующий round начинает с этого знания, а не с повторения того же эксперимента. В этом смысле harness экономит не только деньги на GPU, но и время на спор о том, что «на самом деле» показал прогон.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Откройте \texttt{evals/v7/decision-v7/manifest.json} и найдите три вещи: закреплённые ревизии баз, список trainable-источников и хеши партиций. Что изменится в отчёте, если поменять одну строку в \texttt{development}?
+\item
+  Возьмите план из \texttt{experiments/round19/lr2e6.json} и добавьте в него заведомо недопустимое поле. Запустите \texttt{kev.experiment\ -\/-dry-run} и объясните, какая проверка сработала.
+\item
+  Сравните два trial из одного study по \texttt{result.json}: найдите \texttt{provenance}, \texttt{gates}, \texttt{paired\_comparison} и объясните, почему \texttt{promotable} равен \texttt{false} даже при пройденных воротах.
+\item
+  Придумайте критерий для round в терминах \texttt{left}, \texttt{op}, \texttt{right}, который проверяет не рост accuracy, а отсутствие роста уверенных ошибок. Запишите его в JSON.
+\item
+  Запустите \texttt{kev.rounds\ validate\ experiments/rounds/r19.json} и разберите, какие проверки он выполняет. Чем отличается \texttt{problems} от \texttt{archived}?
+\item
+  Откройте \texttt{tests/test\_rounds.py} и объясните, почему read-out round 5 выполняется без архива, а round 10 --- только с \texttt{KEV\_ROUNDS\_ROOT}.
+\item
+  Сформулируйте гипотезу, для которой нужен attribution-арм с \texttt{select:\ false}. Почему его результат нельзя использовать для выбора кандидата?
+\end{enumerate}

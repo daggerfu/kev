@@ -1,0 +1,321 @@
+Serving decision-модели упирается не в FLOPs, а в память. Веса должны поместиться рядом с KV-кэшем, буферами батча и CUDA-контекстом; если не помещаются, вы получаете OOM до первого запроса. Обучение упирается в другую стену: оптимизатору нужны копии весов и моменты, и для full-weight 27B это сотни гигабайт хоста, а не гигабайты карты. Эта глава собирает опубликованные числа, арифметику \texttt{kev/budget.py} и правила выбора в одном месте.
+
+Все latency ниже --- из README, раздел Serving Performance: это медиана 20 замеров model time, которое возвращает API. Сетевые задержки и cold start сюда не входят. Все стоимости --- из \texttt{kev/budget.py}; там, где число получено делением, это сказано.
+
+\section{Что именно занимает память}
+
+Четыре слагаемых, и только первое известно заранее.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Слагаемое
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+От чего зависит
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Можно ли уменьшить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Веса & Число параметров × байт на параметр & dtype, квантование, меньшая модель \\
+KV-кэш & Число слоёв, голов, длина контекста, batch & короче state, меньше конкурентность \\
+Буферы активаций & Длина пачки, \texttt{SERVE\_MAX\_PACKED}, row form & меньше вопросы/state, иной батчинг \\
+Контекст рантайма & CUDA, cuBLAS, CUDA graphs & отключить graphs, меньший bucket \\
+\end{longtable}
+
+Правило для весов простое: bf16 --- два байта на параметр, fp32 --- четыре. Отсюда 0.8B --- около 1.6 ГБ в bf16, 4B --- около 8 ГБ, 9B --- около 18 ГБ, 27B --- около 54 ГБ. README уточняет резидентные числа: Kev-9B занимает примерно 17 ГБ GPU-памяти, Kev-27B --- 55 ГБ весов и около 66 ГБ с буферами батчинга. Разница между «весами» и «резидентной памятью» --- это и есть KV-кэш и буферы.
+
+Для fp32 удвойте веса. Именно поэтому Kev-9B требовал 36 ГБ, чтобы загрузиться с fp32-копией для merge: 18 ГБ базы плюс 18 ГБ копии. На карте с 24 ГБ это не влезает, и сообщение \texttt{CUDA\ out\ of\ memory} появляется до первого запроса.
+
+\begin{kevcallout}{Под капотом}{accent}
+\texttt{LoadOptions.dtype=None} означает fp32, а не «решить по устройству». Автоматический bf16 живёт только в \texttt{kev.serve}. Если вы загружаете модель библиотекой, вы получаете точный, но дорогой путь; если сервером --- быстрый. Это главная причина, по которой одно и то же имя модели занимает разную память в двух разных программах.
+\end{kevcallout}
+
+\section{Что измерять}
+
+Пять чисел отвечают на вопрос «подходит ли железо», и ни одно из них нельзя заменить чужим бенчмарком.
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{VRAM peak} --- помещается ли модель вместе с активациями. Смотрите \texttt{nvidia-smi} под нагрузкой, а не сразу после загрузки.
+\item
+  \textbf{Latency p50/p95} --- один запрос и batch. Среднее скрывает хвост, который и определяет таймауты.
+\item
+  \textbf{Throughput} --- запросов в секунду при реальной очереди, а не на одном клиенте.
+\item
+  \textbf{\$/1M решений} --- стоимость на объём с учётом простоя и cold start.
+\item
+  \textbf{Cold start} --- загрузка весов, компиляция и прогрев. На Modal это десятки секунд; на локальной машине --- меньше, но не ноль.
+\end{itemize}
+
+Грубая оценка VRAM начинается с весов:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+weights\PYGZus{}bf16 \PYGZti{}= params * 2 bytes
+weights\PYGZus{}fp32 \PYGZti{}= params * 4 bytes
+\end{Verbatim}
+\end{kevcodebox}
+
+К весам добавляются активации, KV-кэш и framework overhead. Для обучения добавляются градиенты и optimizer states. Пример: 135M параметров в bf16 --- это около 0.27 ГБ только на веса, плюс запас на буферы.
+
+\section{GPU: опубликованные замеры}
+
+Источник: README, раздел Serving Performance. В колонках времени первое число --- новый текст, второе --- тот же текст повторно (prefix cache). Пропускная способность измерена на 64 конкурентных клиентах, по шесть вопросов о новом коротком тексте.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1364}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1364}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1818}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1818}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1818}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1818}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+GPU
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+\$/ч
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Короткий текст, 6 вопросов (новый / cache)
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Длинный текст, 5 вопросов, 2200 токенов (новый / cache)
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Запросов/с
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Kev-0.8B & L4 & 0.80 & 22.7 / 16.1 мс & 108.6 / 32.3 мс & 62.8 \\
+Kev-4B & L40S & 1.95 & 41.5 / 27.7 мс & 145.2 / 43.0 мс & 51.4 \\
+Kev-4B & H100 & 3.95 & 18.1 / 12.9 мс & 89.4 / 22.5 мс & 100.8 \\
+Kev-9B & L40S & 1.95 & 66.4 / 42.7 мс & 235.6 / 57.5 мс & 32.7 \\
+Kev-9B & H100 & 3.95 & 24.0 / 16.6 мс & 88.5 / 26.4 мс & 79.5 \\
+Kev-27B & B200 & 6.25 & 46.5 / 32.2 мс & 178.0 / 52.1 мс & 44.2 \\
+Kev-27B & H200 & 4.54 & 65.5 / 48.0 мс & 267.9 / 71.9 мс & 30.3 \\
+Kev-27B & H100 & 3.95 & 75.0 / 52.0 мс & 277.5 / 79.3 мс & 28.9 \\
+\end{longtable}
+
+Три вывода, которые следуют из чисел, а не из маркетинга. L4 достаточен для 0.8B, но слишком медленный для 4B. A100 здесь медленнее L40S и дороже, поэтому его нет в таблице. Под нагрузкой 27B упирается в вычисления, а не в память: B200, H200 и H100 дают примерно одинаковую стоимость запроса, хотя абсолютная latency различается.
+
+Повторный текст дешевле нового в два-четыре раза, потому что state берётся из prefix-кэша. Это не бесплатное ускорение: кэш занимает память, а на гибридной базе промах стоит дорого, поэтому \texttt{prefix\_min\_tokens} у неё равен нулю.
+
+\section{Apple Silicon и CPU}
+
+На Apple Silicon всё измеряется сотнями миллисекунд. Пять вопросов о тексте примерно на 270 токенов, M5 с 32 ГБ:
+
+\begin{longtable}[]{@{}lrr@{}}
+\toprule\noalign{}
+Модель & Новый текст & Тот же текст снова \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Kev-0.8B & 149 мс & 28 мс \\
+Kev-4B & 721 мс & 136 мс \\
+\end{longtable}
+
+Kev-27B на Mac не запускается: 55 ГБ весов не помещаются в 32 ГБ, а отдельного 80-гигабайтного Mac в поддерживаемом наборе нет. Это ограничение README, а не временная недоделка.
+
+CPU-путь нужен для трёх вещей: проверки корректности, CI и Ollama. Он не предсказывает GPU-latency. Локальный замер из главы 2 на Tesla T4 и 12 ГБ RAM показывает секунды на запрос; это нижняя граница и способ понять, какие модели вообще помещаются, а не план продакшена.
+
+\section{Стоимость: ставки и арифметика}
+
+\texttt{kev/budget.py} --- единственный источник ставок. GPU считаются в долларах за GPU-час, CPU --- за ядро-час, память и диск --- за ГиБ-час.
+
+\begin{longtable}[]{@{}lr@{}}
+\toprule\noalign{}
+Ресурс & Ставка \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+H100 & \$3.95 / GPU·ч \\
+H200 & \$4.54 / GPU·ч \\
+B200 & \$6.25 / GPU·ч \\
+T4 & \$0.59 / GPU·ч \\
+CPU & \$0.04730 / ядро·ч \\
+RAM & \$0.008 / ГиБ·ч \\
+Диск & как RAM, 20:1 \\
+\end{longtable}
+
+Ставка GPU --- не стоимость контейнера. \texttt{hourly\_rate(gpu,\ full\_ft)} прибавляет CPU и memory limit, а для full-weight ещё и эфемерный диск. LoRA-контейнер просит 4 ядра и 192 ГиБ; это добавляет около \$1.73/ч. Full-weight на восьми H200 просит 16 ядер, 460 ГиБ и 1 ТиБ диска; надбавка около \$4.85/ч, а весь контейнер --- около \$41/ч. Поэтому оценка «27B, одна эпоха, 7.1 ч, \$293» сходится: 7.1 × 41 ≈ 291.
+
+\begin{longtable}[]{@{}lrrr@{}}
+\toprule\noalign{}
+Контейнер & GPU & Надбавка CPU/RAM/диск & Итого в час \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+LoRA, H100 & 3.95 & \textasciitilde1.73 & \textasciitilde5.68 \\
+LoRA, H200 & 4.54 & \textasciitilde1.73 & \textasciitilde6.27 \\
+LoRA, B200 & 6.25 & \textasciitilde1.73 & \textasciitilde7.98 \\
+Full-weight, 1×H200 & 4.54 & \textasciitilde4.74 & \textasciitilde9.28 \\
+Full-weight, 8×H200 & 36.32 & \textasciitilde4.85 & \textasciitilde41.17 \\
+\end{longtable}
+
+Это арифметика по формулам \texttt{budget.py}, а не биллинг. Реальный счёт зависит от простоя, загрузки образа, скачивания весов и хранения томов. \texttt{uv\ run\ modal\ billing\ summary\ -\/-json} --- единственный способ узнать фактическую сумму.
+
+Если нужна цена одного запроса, разделите стоимость контейнера на пропускную способность из G.3. Для saturation-режима при 64 клиентах: 4B на H100 --- около \$10.9 за миллион запросов; 0.8B на L4 --- около \$3.5; 9B на H100 --- около \$13.8; 27B на H100 --- около \$38. Формула та же, что для любого сервиса:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYGZdl{}/1M = (цена\PYGZus{}GPU\PYGZus{}в\PYGZus{}час / (запросов\PYGZus{}в\PYGZus{}сек * 3600)) * 1\PYGZus{}000\PYGZus{}000
+\end{Verbatim}
+\end{kevcodebox}
+
+Это нижняя граница. На практике добавьте простой, сеть, retries, cold start и неравномерность нагрузки, поэтому считайте результат ориентиром, а не тарифом.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не сравнивайте \texttt{\$/ч} из README с итоговым счётом. README округляет GPU-ставку, а Modal тарифицирует контейнер целиком, включая CPU и memory limit. Кроме того, full-weight study ретраится после таймаута: \texttt{compute\_bound} умножает на \texttt{1\ +\ FULL\_FT\_RETRIES}, то есть на три попытки. Бюджет, равный одной оценке времени, будет меньше admission bound, и \texttt{kev.rounds\ validate} это поймает.
+\end{kevcallout}
+
+\section{Full-weight: память хоста}
+
+Для full-weight действует правило «2 + 2 + 12 байт на параметр»: bf16-вес, bf16-градиент и fp32-мастер с двумя моментами AdamW. На одной карте состояние живёт в host RAM; при FSDP2 --- шардируется по рангам.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1304}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1739}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1739}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1739}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1739}}
+  >{\raggedleft\arraybackslash}p{(\columnwidth - 10\tabcolsep) * \real{0.1739}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модель
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Веса bf16
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Градиенты
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Мастера и моменты
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Хост на 1 GPU
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedleft
+Состояние на GPU при 8 рангах
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+0.8B & 1.6 ГБ & 1.6 ГБ & 9.6 ГБ & \textasciitilde10 ГБ & \textasciitilde1.2 ГБ \\
+4B & 8 ГБ & 8 ГБ & 48 ГБ & \textasciitilde48 ГБ & \textasciitilde6 ГБ \\
+9B & 18 ГБ & 18 ГБ & 108 ГБ & \textasciitilde108 ГБ & \textasciitilde14 ГБ \\
+27B & \textasciitilde51 ГБ & \textasciitilde51 ГБ & \textasciitilde310 ГБ & \textasciitilde310 ГБ & \textasciitilde38 ГБ \\
+\end{longtable}
+
+Отсюда ресурсы контейнера: одна карта --- 24 ядра, 360/400 ГиБ; шардинг --- 16 ядер, 400/460 ГиБ; диск --- 1 ТиБ. Resume-точка 27B --- около 307 ГБ, собранный чекпоинт --- около 51 ГБ. Обе цифры не ошибка конфигурации, а прямое следствие того, что мастера и моменты хранятся в fp32.
+
+\begin{kevcallout}{Практика}{practice}
+Для 27B на одной H200 узкое место --- не веса, а активации: bf16-веса и градиенты оставляют около 35 ГБ. \texttt{-\/-row\_budget\ 8192} режет проход по токенам и позволяет влезть; \texttt{-\/-length\_sort\ 1} выравнивает микро-батчи. Без них первый же широкий проход упадёт по памяти, хотя модель формально помещается.
+\end{kevcallout}
+
+\section{Как выбрать}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Задача
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Минимум
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Разумно
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Попробовать API & CPU, 8 ГБ RAM & 0.8B через Ollama \\
+Локальная разработка & 16 ГБ RAM & 4B на L4 или 32 ГБ Mac \\
+Продакшен 4B & L40S 48 ГБ & H100 при высокой нагрузке \\
+Продакшен 9B & L40S 48 ГБ & H100, если важна latency \\
+27B serving & H100 80 ГБ & B200/H200; под нагрузкой разница в цене мала \\
+27B full-weight & 1×H200, 400 ГиБ host & 8×H200, 460 ГиБ host, 1 ТиБ диска \\
+Бюджетный эксперимент & T4 16 ГБ & L4 для 0.8B, L40S для 4B \\
+\end{longtable}
+
+Tesla T4 с 16 ГБ --- рабочая бюджетная карта для SmolLM2-135M/360M, DistilBERT и MiniLM, небольшого fine-tune и inference Kev-4B при подходящей настройке. Для 9B и выше проверяйте dtype, checkpointing и длину входа: «поместилось» на T4 ещё не значит «быстро».
+
+Выбор начинается с памяти, а не с цены. Сначала отсеките модели, которые не помещаются: 9B в fp32 на 24 ГБ не поедет, 27B на Mac не поедет, full-weight 27B на одной карте с 64 ГБ host не поедет. Потом сравните два-три оставшихся варианта на своих строках. Только потом смотрите на \texttt{\$/ч}.
+
+\section{Квантование}
+
+Квантование --- способ уменьшить веса, а не бесплатное ускорение. В репозитории Kev нет экспортёра в GGUF или ONNX, поэтому квантованные теги --- это опубликованные артефакты Ollama, а не результат вашей конвертации.
+
+\begin{longtable}[]{@{}lrrrl@{}}
+\toprule\noalign{}
+Формат & Байт на параметр & 9B & 27B & Где \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+BF16 & 2 & \textasciitilde18 ГБ & \textasciitilde54 ГБ & Kev serving, \texttt{KEV\_DTYPE=bf16} \\
+Q8\_0 & \textasciitilde1 & \textasciitilde9.5 ГБ & --- & Ollama \\
+Q4\_K\_M & \textasciitilde0.55 & \textasciitilde5.6 ГБ & \textasciitilde17 ГБ & Ollama \\
+NVFP4 & \textasciitilde0.5 & 6.7 ГБ файл & 19 ГБ файл & Ollama, Apple \\
+\end{longtable}
+
+Размер файла не равен резидентной памяти. На Apple M5 Max Kev-9B в NVFP4 занимает 11.16 ГиБ при файле 6.7 ГБ, 27B --- 25.56 ГиБ при 19 ГБ. Разница --- KV-кэш и буферы. Поэтому на машине с 12 ГБ RAM ни 9B, ни 27B не поедут, сколько бы ни было свободно на диске.
+
+Квантование меняет ответы. На JevBench v1.2.16 (231 задача) 9B BF16 дал 184 правильных, NVFP4 --- 183; 27B BF16 --- 202, NVFP4 --- 205. Разница в один-три ответа на такой выборке --- шум, а не «квант улучшает модель». Паритет надо измерять на своих строках, а не предполагать по имени тега.
+
+\section{Проверить на своём железе}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} ряд таблицы G.3 на своём аккаунте Modal}
+uv\PYG{+w}{ }run\PYG{+w}{ }modal\PYG{+w}{ }run\PYG{+w}{ }modal\PYGZus{}app.py::serving\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}gpu\PYG{+w}{ }L40S\PYG{+w}{ }\PYGZhy{}\PYGZhy{}name\PYG{+w}{ }my\PYGZhy{}row
+
+\PYG{c+c1}{\PYGZsh{} локальный CUDA\PYGZhy{}замер}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }scripts/serving\PYGZus{}bench.py\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b
+
+\PYG{c+c1}{\PYGZsh{} что реально загружено и сколько занято}
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:8009/v1/models\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+nvidia\PYGZhy{}smi
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{/v1/models} возвращает backend и precision, а \texttt{nvidia-smi} --- фактическое потребление. Если цифры расходятся с README, сначала проверьте dtype, backend и длину state, и только потом делайте вывод о регрессии: опубликованные строки сняты на конкретном чекпоинте и конкретной версии кода.
+
+В отчёт о замере включайте поля, без которых «быстро» и «дёшево» ничего не значат:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+model, revision, gpu, dtype, batch, seq\PYGZus{}len, questions\PYGZus{}per\PYGZus{}request,
+latency\PYGZus{}p50\PYGZus{}ms, latency\PYGZus{}p95\PYGZus{}ms, throughput\PYGZus{}rps, peak\PYGZus{}vram\PYGZus{}gb, cost\PYGZus{}per\PYGZus{}1m
+\end{Verbatim}
+\end{kevcodebox}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Посчитайте по правилу «2 + 2 + 12 байт» память для 13B-модели на одной карте и при восьми рангах. Какая колонка ограничивает выбор GPU?
+\item
+  Возьмите 4B на H100 из G.3. Посчитайте стоимость миллиона запросов при 64 клиентах и объясните, какие расходы не вошли.
+\item
+  Сравните \texttt{hourly\_rate("H200:8",\ full\_ft=True)} с произведением \texttt{8\ ×\ 4.54}. Откуда берётся разница?
+\item
+  Выберите GPU для 9B в fp32 с state 8192. Влезает ли модель? Что дешевле --- bf16 или \texttt{KEV\_MERGE=0}?
+\item
+  Скачайте \texttt{kev:9b} в Q4\_K\_M и измерьте \texttt{ollama\ ps} под нагрузкой. Сопоставьте резидентную память с файлом и таблицей G.8.
+\item
+  Объясните, почему 27B full-weight требует 400 ГиБ host, хотя весит 51 ГБ. Какие три копии параметров там лежат?
+\item
+  Прогоните \texttt{serving\_bench.py} на своей карте и сравните с ближайшей строкой README. Укажите dtype и backend, при которых снимали замер.
+\end{enumerate}

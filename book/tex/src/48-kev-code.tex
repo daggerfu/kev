@@ -1,0 +1,323 @@
+Эта глава --- практический walkthrough по коду Kev. Цель не пересказать весь репозиторий, а показать, как один запрос проходит путь \texttt{JSON\ -\textgreater{}\ record\ -\textgreater{}\ tokens\ -\textgreater{}\ hidden\ states\ -\textgreater{}\ logits\ -\textgreater{}\ answer}, и где в коде живут инварианты, о которых говорилось раньше.
+
+Опираться будем на реальные файлы репозитория: \texttt{kev/api.py}, \texttt{kev/model.py}, \texttt{kev/train.py}, \texttt{kev/checkpoint.py}, \texttt{kev/serve.py}.
+
+\section{Карта модулей}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Модуль
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Роль
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Ключевые символы
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{kev/api.py} & Контракт System One, рендер state, разбор ответов & \texttt{SystemOneRequest}, \texttt{to\_record}, \texttt{render}, \texttt{question\_keys} \\
+\texttt{kev/model.py} & Токенизация/маски/row form/pointer head/forward & \texttt{encode}, \texttt{branch\_mask\_batch}, \texttt{rows\_of}, \texttt{rows\_form}, \texttt{PointerHead}, \texttt{DecisionModel} \\
+\texttt{kev/train.py} & Training loop, loss & \texttt{training\_requests}, \texttt{batch\_loss}, \texttt{encode\_batch}, \texttt{main} \\
+\texttt{kev/checkpoint.py} & Загрузка/сохранение чекпоинта, backend selection & \texttt{Checkpoint}, \texttt{LoadOptions}, \texttt{read\_meta}, \texttt{warm\_start} \\
+\texttt{kev/serve.py} & HTTP API, batching, prefix cache, CUDA graphs & \texttt{Server}, FastAPI routes \\
+\end{longtable}
+
+\section{Контракт: из запроса в record}
+
+\texttt{kev/api.py} принимает TypeSafe/System One-совместимый запрос и превращает его во внутреннюю запись. Это важно: и обучение, и serving используют один путь.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} kev/api.py (фрагмент, с комментариями)}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{to\PYGZus{}record}\PYG{p}{(}\PYG{n}{req}\PYG{p}{:} \PYG{n}{SystemOneRequest}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n+nb}{dict}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} state может быть строкой или JSON\PYGZhy{}объектом; render() делает канонический текст.}
+    \PYG{n}{state} \PYG{o}{=} \PYG{n}{render}\PYG{p}{(}\PYG{n}{req}\PYG{o}{.}\PYG{n}{state}\PYG{p}{)}
+
+    \PYG{n}{questions} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{k}{for} \PYG{n}{q} \PYG{o+ow}{in} \PYG{n}{req}\PYG{o}{.}\PYG{n}{questions}\PYG{p}{:}
+        \PYG{k}{if} \PYG{n}{q}\PYG{o}{.}\PYG{n}{kind} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}
+            \PYG{c+c1}{\PYGZsh{} Choice/Noul: варианты становятся текстами \PYGZdq{}key: description\PYGZdq{}.}
+            \PYG{n}{opts} \PYG{o}{=} \PYG{p}{[}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{o}\PYG{o}{.}\PYG{n}{key}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{o}\PYG{o}{.}\PYG{n}{description}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{q}\PYG{o}{.}\PYG{n}{options}\PYG{p}{]}
+            \PYG{n}{questions}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instr}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{q}\PYG{o}{.}\PYG{n}{instruction}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{opts}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+        \PYG{k}{elif} \PYG{n}{q}\PYG{o}{.}\PYG{n}{kind} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{score}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:}
+            \PYG{c+c1}{\PYGZsh{} Score: варианты — уровни шкалы в фиксированном порядке.}
+            \PYG{n}{opts} \PYG{o}{=} \PYG{p}{[}\PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+si}{\PYGZob{}}\PYG{n}{level}\PYG{o}{.}\PYG{n}{value}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{: }\PYG{l+s+si}{\PYGZob{}}\PYG{n}{level}\PYG{o}{.}\PYG{n}{label}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}} \PYG{k}{for} \PYG{n}{level} \PYG{o+ow}{in} \PYG{n}{q}\PYG{o}{.}\PYG{n}{levels}\PYG{p}{]}
+            \PYG{n}{questions}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instr}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{q}\PYG{o}{.}\PYG{n}{instruction}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{opts}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+        \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{state}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{questions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{questions}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Идея: формат текста стабилен. Если training рендерит иначе, чем serving, модель видит другой distribution.
+
+\section{Encode: текст становится тензорами}
+
+\texttt{encode()} в \texttt{kev/model.py} --- место, где появляется геометрия модели.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} kev/model.py (упрощённо)}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{encode}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{rec}\PYG{p}{,} \PYG{n}{max\PYGZus{}state}\PYG{o}{=}\PYG{n}{MAX\PYGZus{}STATE}\PYG{p}{,} \PYG{n}{max\PYGZus{}branch}\PYG{o}{=}\PYG{n}{MAX\PYGZus{}BRANCH}\PYG{p}{,} \PYG{n}{strict}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{,} \PYG{n}{option\PYGZus{}isolation}\PYG{o}{=}\PYG{k+kc}{False}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} 1) Пользовательский текст санитизируется: \PYGZlt{}|...|\PYGZgt{} нельзя подделать.}
+    \PYG{n}{state\PYGZus{}tokens} \PYG{o}{=} \PYG{n}{user\PYGZus{}tokens}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{rec}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{state}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}
+
+    \PYG{c+c1}{\PYGZsh{} 2) State обрезается (или падает в strict режиме).}
+    \PYG{k}{if} \PYG{n}{strict} \PYG{o+ow}{and} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{state\PYGZus{}tokens}\PYG{p}{)} \PYG{o}{+} \PYG{l+m+mi}{1} \PYG{o}{\PYGZgt{}} \PYG{n}{max\PYGZus{}state}\PYG{p}{:}
+        \PYG{k}{raise} \PYG{n}{ContextOverflow}\PYG{p}{(}\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{)}
+    \PYG{n}{S} \PYG{o}{=} \PYG{p}{[}\PYG{n}{tok}\PYG{o}{.}\PYG{n}{convert\PYGZus{}tokens\PYGZus{}to\PYGZus{}ids}\PYG{p}{(}\PYG{n}{SPECIAL}\PYG{p}{[}\PYG{l+m+mi}{0}\PYG{p}{]}\PYG{p}{)}\PYG{p}{]} \PYG{o}{+} \PYG{n}{state\PYGZus{}tokens}\PYG{p}{[}\PYG{p}{:} \PYG{n}{max\PYGZus{}state} \PYG{o}{\PYGZhy{}} \PYG{l+m+mi}{1}\PYG{p}{]}
+
+    \PYG{c+c1}{\PYGZsh{} 3) Для каждого вопроса строится branch: \PYGZlt{}q\PYGZgt{} instr \PYGZlt{}opt\PYGZgt{}... \PYGZlt{}/opt\PYGZgt{} \PYGZlt{}decide\PYGZgt{}}
+    \PYG{k}{for} \PYG{n}{k}\PYG{p}{,} \PYG{n}{q} \PYG{o+ow}{in} \PYG{n+nb}{enumerate}\PYG{p}{(}\PYG{n}{rec}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{questions}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{n}{start}\PYG{o}{=}\PYG{l+m+mi}{1}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{instr} \PYG{o}{=} \PYG{p}{[}\PYG{n}{q\PYGZus{}id}\PYG{p}{]} \PYG{o}{+} \PYG{n}{user\PYGZus{}tokens}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{q}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{instr}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)}
+        \PYG{n}{spans} \PYG{o}{=} \PYG{p}{[}\PYG{p}{[}\PYG{n}{o\PYGZus{}id}\PYG{p}{]} \PYG{o}{+} \PYG{n}{user\PYGZus{}tokens}\PYG{p}{(}\PYG{n}{tok}\PYG{p}{,} \PYG{n}{o}\PYG{p}{)} \PYG{o}{+} \PYG{p}{[}\PYG{n}{c\PYGZus{}id}\PYG{p}{]} \PYG{k}{for} \PYG{n}{o} \PYG{o+ow}{in} \PYG{n}{q}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{options}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{]}
+        \PYG{n}{br} \PYG{o}{=} \PYG{n}{instr} \PYG{o}{+} \PYG{p}{[}\PYG{n}{t} \PYG{k}{for} \PYG{n}{sp} \PYG{o+ow}{in} \PYG{n}{spans} \PYG{k}{for} \PYG{n}{t} \PYG{o+ow}{in} \PYG{n}{sp}\PYG{p}{]} \PYG{o}{+} \PYG{p}{[}\PYG{n}{d\PYGZus{}id}\PYG{p}{]}
+        \PYG{c+c1}{\PYGZsh{} Ветка не обрезается молча: переполнение = ошибка.}
+        \PYG{k}{if} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{br}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{max\PYGZus{}branch} \PYG{o}{\PYGZhy{}} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{S}\PYG{p}{)}\PYG{p}{:}
+            \PYG{k}{raise} \PYG{n}{ContextOverflow}\PYG{p}{(}\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{)}
+
+        \PYG{c+c1}{\PYGZsh{} 4) Индексы ответа: где \PYGZlt{}decide\PYGZgt{} и где \PYGZlt{}/opt\PYGZgt{} каждого варианта.}
+        \PYG{n}{decide\PYGZus{}idx}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{)}
+        \PYG{n}{opt\PYGZus{}idx}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{)}
+
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{ids}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{seg}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{seg}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{pos}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{pos}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{opt}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{opt}\PYG{p}{,}
+            \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decide\PYGZus{}idx}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{decide\PYGZus{}idx}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{opt\PYGZus{}idx}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{opt\PYGZus{}idx}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{labels}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{o}{.}\PYG{o}{.}\PYG{o}{.}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Что здесь критично:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{user\_tokens()} защищает delimiters;
+\item
+  state может truncation-иться, branch --- нет;
+\item
+  \texttt{seg}/\texttt{opt} потом питают mask;
+\item
+  \texttt{decide\_idx}/\texttt{opt\_idx} --- единственный «адрес» ответа.
+\end{itemize}
+
+\section{Mask и row form}
+
+Для packed attention-only пути строится block-causal mask:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n}{causal} \PYG{o}{=} \PYG{n}{torch}\PYG{o}{.}\PYG{n}{tril}\PYG{p}{(}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{ones}\PYG{p}{(}\PYG{n}{L}\PYG{p}{,} \PYG{n}{L}\PYG{p}{,} \PYG{n}{dtype}\PYG{o}{=}\PYG{n}{torch}\PYG{o}{.}\PYG{n}{bool}\PYG{p}{,} \PYG{n}{device}\PYG{o}{=}\PYG{n}{device}\PYG{p}{)}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} обычная causal mask}
+\PYG{n}{same} \PYG{o}{=} \PYG{p}{(}\PYG{n}{s}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{==} \PYG{n}{s}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{]}\PYG{p}{)} \PYG{o}{|} \PYG{p}{(}\PYG{n}{s}\PYG{p}{[}\PYG{p}{:}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{,} \PYG{p}{:}\PYG{p}{]} \PYG{o}{==} \PYG{l+m+mi}{0}\PYG{p}{)}          \PYG{c+c1}{\PYGZsh{} same branch или state}
+\PYG{n}{allow} \PYG{o}{=} \PYG{n}{causal}\PYG{p}{[}\PYG{k+kc}{None}\PYG{p}{]} \PYG{o}{\PYGZam{}} \PYG{n}{same} \PYG{o}{\PYGZam{}} \PYG{n}{valid\PYGZus{}key}                                   \PYG{c+c1}{\PYGZsh{} block\PYGZhy{}causal правило}
+\end{Verbatim}
+\end{kevcodebox}
+
+Но hybrid Qwen3.5 (с Gated DeltaNet) не может честно соблюдать эту маску в packed-виде, поэтому:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{rows\PYGZus{}form}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} Hybrid backbone (Gated DeltaNet) не может честно выполнить packed block\PYGZhy{}causal mask.}
+    \PYG{c+c1}{\PYGZsh{} Тогда каждый вопрос прогоняется отдельной causal row: state + question branch.}
+    \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{hybrid} \PYG{o+ow}{or} \PYG{n+nb}{max}\PYG{p}{(}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{e}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)} \PYG{k}{for} \PYG{n}{e} \PYG{o+ow}{in} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{,} \PYG{n}{default}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{SERVE\PYGZus{}MAX\PYGZus{}PACKED}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это одно из самых важных архитектурных решений Kev: корректность изоляции важнее packed-эффективности.
+
+\section{Pointer head: как логиты становятся ответом}
+
+Backbone даёт hidden state на каждый токен. Pointer head сравнивает состояние на \texttt{\textless{}decide\textgreater{}} с состояниями на \texttt{\textless{}/opt\textgreater{}}.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{class}\PYG{+w}{ }\PYG{n+nc}{PointerHead}\PYG{p}{(}\PYG{n}{nn}\PYG{o}{.}\PYG{n}{Module}\PYG{p}{)}\PYG{p}{:}
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{d}\PYG{p}{,} \PYG{n}{dp}\PYG{o}{=}\PYG{l+m+mi}{256}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n+nb}{super}\PYG{p}{(}\PYG{p}{)}\PYG{o}{.}\PYG{n+nf+fm}{\PYGZus{}\PYGZus{}init\PYGZus{}\PYGZus{}}\PYG{p}{(}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{q}\PYG{p}{,} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{k} \PYG{o}{=} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{d}\PYG{p}{,} \PYG{n}{dp}\PYG{p}{)}\PYG{p}{,} \PYG{n}{nn}\PYG{o}{.}\PYG{n}{Linear}\PYG{p}{(}\PYG{n}{d}\PYG{p}{,} \PYG{n}{dp}\PYG{p}{)}  \PYG{c+c1}{\PYGZsh{} query/key projections}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{scale} \PYG{o}{=} \PYG{l+m+mi}{1} \PYG{o}{/} \PYG{n}{math}\PYG{o}{.}\PYG{n}{sqrt}\PYG{p}{(}\PYG{n}{dp}\PYG{p}{)}
+        \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{temperature} \PYG{o}{=} \PYG{l+m+mf}{1.0}  \PYG{c+c1}{\PYGZsh{} calibration temperature, применяется только в eval mode}
+
+    \PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{forward}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{h\PYGZus{}decide}\PYG{p}{,} \PYG{n}{h\PYGZus{}opts}\PYG{p}{)}\PYG{p}{:}  \PYG{c+c1}{\PYGZsh{} [d], [K,d] \PYGZhy{}\PYGZgt{} [K]}
+        \PYG{n}{z} \PYG{o}{=} \PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{k}\PYG{p}{(}\PYG{n}{h\PYGZus{}opts}\PYG{p}{)} \PYG{o}{@} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{q}\PYG{p}{(}\PYG{n}{h\PYGZus{}decide}\PYG{p}{)}\PYG{p}{)} \PYG{o}{*} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{scale}  \PYG{c+c1}{\PYGZsh{} score каждого option}
+        \PYG{c+c1}{\PYGZsh{} В обучении temperature=1 (raw logits). В eval можно делить на T для calibration.}
+        \PYG{k}{return} \PYG{n}{z} \PYG{k}{if} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{training} \PYG{o+ow}{or} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{temperature} \PYG{o}{==} \PYG{l+m+mf}{1.0} \PYG{k}{else} \PYG{n}{z} \PYG{o}{/} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{temperature}
+\end{Verbatim}
+\end{kevcodebox}
+
+Комментарий к сути:
+
+\begin{itemize}
+\tightlist
+\item
+  модель не генерирует текст ответа;
+\item
+  она ставит score каждому варианту;
+\item
+  \texttt{softmax(z)} даёт вероятности;
+\item
+  температура меняет confidence, но не argmax.
+\end{itemize}
+
+\section{Training loss}
+
+В \texttt{kev/train.py} типичный путь --- cross-entropy по правильному варианту. Упрощённо:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} kev/train.py (концептуальный фрагмент)}
+\PYG{n}{logits} \PYG{o}{=} \PYG{n}{model}\PYG{p}{(}\PYG{n}{enc}\PYG{p}{)}                 \PYG{c+c1}{\PYGZsh{} pointer logits по options}
+\PYG{n}{loss} \PYG{o}{=} \PYG{n}{F}\PYG{o}{.}\PYG{n}{cross\PYGZus{}entropy}\PYG{p}{(}\PYG{n}{logits}\PYG{p}{,} \PYG{n}{y}\PYG{p}{)}   \PYG{c+c1}{\PYGZsh{} y = индекс правильного option}
+
+\PYG{c+c1}{\PYGZsh{} Дополнительно могут включаться:}
+\PYG{c+c1}{\PYGZsh{} \PYGZhy{} permutation KL (\PYGZhy{}\PYGZhy{}perm\PYGZus{}kl): logits до/после перестановки options должны быть согласованы}
+\PYG{c+c1}{\PYGZsh{} \PYGZhy{} anchor KL (\PYGZhy{}\PYGZhy{}anchor\PYGZus{}w): не уходить слишком далеко от frozen base}
+\PYG{c+c1}{\PYGZsh{} \PYGZhy{} RPS / smoothing / Brier / focal (в отдельных режимах экспериментов)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Практическая интерпретация:
+
+\begin{itemize}
+\tightlist
+\item
+  CE/NLL учит правильный класс;
+\item
+  permutation/anchor регуляризуют поведение;
+\item
+  calibration позже настраивается temperature на development rows.
+\end{itemize}
+
+\section{Checkpoint: что сохраняется}
+
+\texttt{kev/checkpoint.py} отвечает за воспроизводимую загрузку. Важная идея: run dir или Hugging Face repo должен содержать всё нужное для той же модели.
+
+Что обычно важно в checkpoint:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{head.pt} --- веса pointer head и metadata (\texttt{base}, \texttt{revision}, \texttt{head\_dim}, \texttt{temperature}, опции обучения);
+\item
+  adapter/weights в зависимости от режима (LoRA или full-weight);
+\item
+  tokenizer/base model reference.
+\end{itemize}
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} kev/checkpoint.py (смысловой фрагмент)}
+\PYG{c+c1}{\PYGZsh{} LoadOptions управляет backend/dtype/merge/temperature/rows\PYGZus{}per\PYGZus{}pass и др.}
+\PYG{c+c1}{\PYGZsh{} Checkpoint.resolve() понимает локальный путь и Hub id[@rev].}
+\PYG{c+c1}{\PYGZsh{} Loader выбирает путь для LoRA vs full\PYGZhy{}weight checkpoint и не смешивает несовместимые режимы.}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это защищает от «загрузил веса, но не тот base/revision/режим».
+
+\section{Serving path}
+
+\texttt{kev/serve.py} оборачивает модель в FastAPI сервис:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{POST\ /v1/systemone} --- обычный запрос;
+\item
+  \texttt{POST\ /v1/systemone/permute} --- диагностика permutation;
+\item
+  \texttt{POST\ /v1/systemone/separate} --- row-form debug/diagnostic path;
+\item
+  \texttt{GET\ /v1/models} --- список/метаданные.
+\end{itemize}
+
+Внутри \texttt{Server}:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  запрос валидируется (\texttt{SystemOneRequest});
+\item
+  строится record через \texttt{api.to\_record()};
+\item
+  \texttt{encode()} делает токены;
+\item
+  выбирается packed/row path (\texttt{rows\_form});
+\item
+  pointer head возвращает logits;
+\item
+  API форматирует probabilities/confidence/answers.
+\end{enumerate}
+
+Для производительности есть batching, prefix cache, optional CUDA graphs, fused kernels (когда доступны). Но correctness path должен совпадать с eager/reference.
+
+\section{Инварианты, которые нельзя ломать}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Один encode для train/serve.} Иначе train/serve skew.
+\item
+  \textbf{\texttt{user\_tokens()} обязателен для user text.} Иначе delimiter injection.
+\item
+  \textbf{Branch isolation.} Вопросы не должны видеть друг друга.
+\item
+  \textbf{Hybrid =\textgreater{} row form.} Packed mask не защищает DeltaNet state.
+\item
+  \textbf{Temperature только в eval/inference по смыслу calibration.} Training использует raw logits.
+\item
+  \textbf{Checkpoint metadata проверяется.} Base/revision/options должны совпадать ожиданиям.
+\end{enumerate}
+
+\section{Мини-карта для чтения кода}
+
+Если хотите понять Kev за один вечер, читайте в таком порядке:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \texttt{kev/api.py} --- что такое запрос/ответ.
+\item
+  \texttt{kev/model.py} (\texttt{encode}, \texttt{branch\_mask\_batch}, \texttt{rows\_form}, \texttt{PointerHead}) --- как думает модель.
+\item
+  \texttt{kev/train.py} (\texttt{batch\_loss}, \texttt{main}) --- как она учится.
+\item
+  \texttt{kev/checkpoint.py} --- как всё воспроизводимо загружается.
+\item
+  \texttt{kev/serve.py} --- как это становится API.
+\end{enumerate}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Найдите в \texttt{kev/model.py} место, где branch получает ошибку при переполнении. Почему state ведёт себя иначе?
+\item
+  Проследите путь одного Choice-вопроса от \texttt{to\_record()} до \texttt{PointerHead.forward()}.
+\item
+  Найдите \texttt{rows\_form()} и объясните, почему условие включает и hybrid, и слишком длинный packed запрос.
+\item
+  Где в checkpoint хранится temperature и почему она не меняет argmax?
+\item
+  Какой тест вы бы добавили, если бы меняли mask-логику?
+\end{enumerate}
+
+\section*{Источники}
+
+\begin{itemize}
+\tightlist
+\item
+  Код Kev (этот репозиторий): \texttt{kev/api.py}, \texttt{kev/model.py}, \texttt{kev/train.py}, \texttt{kev/checkpoint.py}, \texttt{kev/serve.py}
+\item
+  Контракт API: \texttt{tests/test\_api.py}, \texttt{README.md}
+\item
+  История/протокол: \texttt{PLAN.md}, \texttt{AGENTS.md}, \texttt{docs/model-cards/}
+\end{itemize}

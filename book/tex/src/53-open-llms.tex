@@ -1,0 +1,218 @@
+Когда говорят «открытая LLM», часто смешивают разные вещи. Для статьи, эксперимента или продуктового решения это опасно: от уровня открытости зависит, можете ли вы проверить устройство модели, воспроизвести обучение, безопасно модифицировать веса и честно описать ограничения.
+
+Эта глава даёт практическую классификацию открытости и показывает, как выбирать модель под задачу: изучение архитектуры, interpretability, дообучение, воспроизводимый research.
+
+\section{Четыре уровня открытости}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Уровень
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что реально открыто
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что можно сделать
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Главный риск
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\textbf{Closed API} & Только API/документация & Использовать модель как сервис & Нельзя проверить веса/данные/обучение, нет гарантии воспроизводимости \\
+\textbf{Open-weight} & Веса + иногда конфиг/токенизатор & Локальный инференс, дообучение, анализ весов & Обычно нет полного recipe обучения и данных \\
+\textbf{Open training recipe (частично)} & Веса + код + часть данных/процесса & Частично воспроизводить обучение & Могут отсутствовать данные, логи, фильтры, полные чекпоинты \\
+\textbf{Fully open / open-science} & Веса, код обучения, данные/состав, конфиги, чекпоинты, логи, eval & Полный разбор и воспроизводимые эксперименты & Дороже по хранению/сложности; лицензии всё равно нужно читать \\
+\end{longtable}
+
+Коротко:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{open-weight} ≠ «можно полностью разобрать, как обучали»;
+\item
+  \textbf{open-source AI} в строгом смысле обычно требует больше, чем просто веса.
+\end{itemize}
+
+\section{Что проверять по чеклисту}
+
+Перед тем как назвать модель «открытой» в статье, проверьте артефакты:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Артефакт
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Зачем нужен
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Пример вопроса
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Лицензия модели & Можно ли использовать/модифицировать/распространять & Есть ли use restrictions? \\
+Веса & Локальный инференс/анализ & Есть ли все shards и checksum? \\
+\texttt{config.json} & Архитектура и размеры & Какие слои, контекст, heads? \\
+Код инференса & Корректный запуск & Какая версия transformers/кода нужна? \\
+Код обучения & Воспроизведение обучения & Есть ли train scripts, configs, scheduler? \\
+Данные или data recipe & Понимание поведения модели & Какие источники, фильтры, dedup, смесь? \\
+Чекпоинты/логи & Анализ динамики обучения & Можно ли сравнить ранние/поздние состояния? \\
+Eval protocol & Сравнимость результатов & Какие бенчмарки, prompts, split'ы? \\
+\end{longtable}
+
+Если чего-то нет, так и пишите: «веса открыты, данные обучения не раскрыты полностью».
+
+\section{Примеры моделей (по уровню открытости)}
+
+Ниже ориентиры, а не юридическое заключение. Перед использованием всегда проверяйте конкретную карточку модели, версию и лицензию.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Проект
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Почему полезен
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что обычно открыто
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Нюанс
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\textbf{OLMo 2} (AllenAI) & Сильный пример open-science LLM & Веса, код, данные/recipe, чекпоинты, логи (в зависимости от релиза) & Проверяйте конкретный релиз и лицензии артефактов \\
+\textbf{OLMoE} (AllenAI) & Хорош для разбора MoE & Open-weight + research artifacts & Нужно отдельно проверять полноту training artifacts \\
+\textbf{Pythia} (EleutherAI) & Классика для interpretability & Веса, код, data pipeline, много чекпоинтов & Архитектура старее, но для исследований очень удобна \\
+\textbf{LLM360 Amber/K2} & Полный lifecycle обучения & Веса, код, данные, логи/чекпоинты & Смотрите лицензии и состав датасетов \\
+\textbf{BLOOM} (BigScience) & Крупная открытая multilingual модель & Веса, код, много документации & Лицензия RAIL: ограничения использования \\
+\textbf{StarCoder2} (BigCode) & Open code LLM кейс & Веса, код, данные/процесс & OpenRAIL-M и ограничения \\
+\textbf{Qwen (open-weight релизы)} & Сильные практичные модели & Обычно веса, конфиг, tokenizer, иногда tech report & Часто это open-weight, а не fully open training pipeline \\
+\end{longtable}
+
+\section{Как выбрать модель под цель}
+
+\subsection*{Если цель --- разобрать архитектуру}
+
+Берите модель с открытым \texttt{config.json}, кодом модели и весами (например, OLMo/Pythia/Qwen open-weight). Этого достаточно для анализа слоёв, attention, shapes.
+
+\subsection*{Если цель --- mechanistic interpretability}
+
+Лучше Pythia/OLMo: много чекпоинтов, понятная research-экосистема, проще сравнивать «как признак появился во время обучения».
+
+\subsection*{Если цель --- воспроизвести обучение}
+
+Нужен fully open/open-science проект: данные, код, конфиги, логи. Open-weight тут недостаточно.
+
+\subsection*{Если цель --- практический продукт}
+
+Open-weight может быть лучшим компромиссом: сильное качество, локальный деплой, дообучение. Но в документации нельзя обещать «полностью воспроизводимая модель».
+
+\section{Лицензии и «открыто» не значит «можно всё»}
+
+Даже когда веса доступны, ограничения могут быть существенными:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Apache 2.0 / MIT-подобные} --- обычно permissive, но читайте NOTICE/attribution.
+\item
+  \textbf{RAIL / OpenRAIL} --- могут содержать use restrictions (ограничения по сценариям использования).
+\item
+  \textbf{Custom/community licenses} --- условия могут зависеть от размера компании, региона, применения.
+\item
+  \textbf{Данные} --- отдельная лицензия/условия на источники и производные датасеты.
+\end{itemize}
+
+Для книги/статьи хорошая формулировка:
+
+\begin{quote}
+Модель X является open-weight (веса и конфиг доступны под лицензией Y), но полные данные обучения и training recipe не раскрыты.
+\end{quote}
+
+Это точнее, чем просто «open source model».
+
+\section{Практический план: честный разбор LLM}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Зафиксируйте model id и revision/commit.
+\item
+  Сохраните \texttt{LICENSE}, \texttt{config.json}, tokenizer files, model card.
+\item
+  Классифицируйте открытость (open-weight / fully open / частично).
+\item
+  Для архитектуры приложите таблицу слоёв/параметров.
+\item
+  Для claims о качестве приложите eval protocol.
+\item
+  Для обучения пишите только то, что подтверждено артефактами.
+\end{enumerate}
+
+\section{Почему это важно для Kev}
+
+Kev сам по себе --- open codebase с воспроизводимыми артефактами (код, тесты, конфиги, отчёты). Но backbone, на котором он строится, может иметь другой уровень открытости. Поэтому в документации полезно разделять:
+
+\begin{itemize}
+\tightlist
+\item
+  открытость \textbf{Kev} (код/recipe/eval);
+\item
+  открытость \textbf{base model} (Qwen3.5 open-weight);
+\item
+  открытость \textbf{training data} (public/private/mirrored).
+\end{itemize}
+
+Это делает claims честными и проверяемыми.
+
+\section*{Источники и ориентиры}
+
+\begin{itemize}
+\tightlist
+\item
+  Model Openness Framework: https://arxiv.org/abs/2403.13784
+\item
+  OSI Open Source AI Definition: https://opensource.org/ai/open-source-ai-definition
+\item
+  OLMo project (AllenAI): https://allenai.org/olmo
+\item
+  Pythia (EleutherAI): https://github.com/EleutherAI/pythia
+\item
+  LLM360: https://www.llm360.ai/
+\item
+  BigScience BLOOM: https://huggingface.co/bigscience/bloom
+\item
+  BigCode StarCoder2: https://huggingface.co/bigcode/starcoder2-15b
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите любую модель с Hugging Face и классифицируйте её по таблице из 53.1.
+\item
+  Найдите в model card, что именно открыто: веса, код обучения, данные, логи.
+\item
+  Почему open-weight достаточно для local inference, но недостаточно для воспроизведения обучения?
+\item
+  Сравните Qwen open-weight и OLMo/Pythia по пригодности для interpretability-статьи.
+\item
+  Напишите одну честную формулировку об открытости модели без слова «open-source», если данные обучения не раскрыты.
+\end{enumerate}

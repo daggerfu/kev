@@ -1,0 +1,284 @@
+В шахматах в каждый момент есть конечный, заранее известный набор легальных ходов. Это ровно тот случай, где decision model чувствует себя естественно: состояние уже дано позицией, вопрос формулируется как «какой ход выбрать», а варианты --- не абстрактные категории, а конкретные ходы из правил игры. Плейграунд Kev в \texttt{/chess} использует эту идею как живую демонстрацию: модель не генерирует SAN-строку и не объясняет план словами, она один раз прогоняет состояние и отдаёт распределение вероятностей по легальным ходам.
+
+В этой главе шахматы --- не обещание «шахматного движка». Kev не обучался на партиях, не строит дерево поиска и не знает дебютной теории как специализированная программа. Пример ценен другим: он показывает, как превратить задачу с жёсткими правилами в контракт System One, как читать распределение, где здесь уместны \texttt{choice} и \texttt{score}, и какие ограничения остаются даже тогда, когда интерфейс выглядит убедительно.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{../docs/chess.png}
+\caption{Playground \texttt{/chess}: доска, легальные ходы и вероятности ходов от Kev.}
+\end{figure}
+
+\section{Почему шахматы хорошо ложатся на \texttt{choice}}
+
+Для генеративной модели ход --- это текст, который нужно правильно записать. Модель может предложить красивый, но нелегальный ход, перепутать нотацию или забыть, что король под шахом. Для decision model ход --- элемент закрытого множества. Если вы сами построили список вариантов, модель физически не может выбрать то, чего в этом списке нет.
+
+В плейграунде список вариантов строится библиотекой \texttt{chess.js}. Код в \texttt{playground/src/lib/chess.ts} получает легальные ходы в verbose-формате и превращает каждый в опцию \texttt{choice}:
+
+\begin{kevcodebox}{TypeScript}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{import}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nx}{Chess}\PYG{p}{,}\PYG{+w}{ }\PYG{k+kr}{type}\PYG{+w}{ }\PYG{n+nx}{Move}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}\PYG{+w}{ }\PYG{k+kr}{from}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}chess.js\PYGZdq{}}\PYG{p}{;}
+\PYG{k}{import}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nx}{api}\PYG{p}{,}\PYG{+w}{ }\PYG{k+kr}{type}\PYG{+w}{ }\PYG{n+nx}{SystemOneRequest}\PYG{p}{,}\PYG{+w}{ }\PYG{k+kr}{type}\PYG{+w}{ }\PYG{n+nx}{SystemOneResponse}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}\PYG{+w}{ }\PYG{k+kr}{from}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}@/lib/kev\PYGZdq{}}\PYG{p}{;}
+
+\PYG{k}{export}\PYG{+w}{ }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{EVAL\PYGZus{}LEVELS}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{p}{[}
+\PYG{+w}{  }\PYG{l+s+s2}{\PYGZdq{}Black is clearly winning\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{l+s+s2}{\PYGZdq{}Black is better\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{l+s+s2}{\PYGZdq{}Roughly equal\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{l+s+s2}{\PYGZdq{}White is better\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{l+s+s2}{\PYGZdq{}White is clearly winning\PYGZdq{}}\PYG{p}{,}
+\PYG{p}{]}\PYG{p}{;}
+
+\PYG{k}{export}\PYG{+w}{ }\PYG{k+kd}{function}\PYG{+w}{ }\PYG{n+nx}{describeMove}\PYG{p}{(}\PYG{n+nx}{m}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{Move}\PYG{p}{)}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{string}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{parts}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+sb}{`}\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{PIECE\PYGZus{}NAMES}\PYG{p}{[}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{piece}\PYG{p}{]}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{ }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{m}\PYG{p}{.}\PYG{k+kr}{from}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{ to }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{to}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{`}\PYG{p}{]}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{captured}\PYG{p}{)}\PYG{+w}{ }\PYG{n+nx}{parts}\PYG{p}{.}\PYG{n+nx}{push}\PYG{p}{(}\PYG{l+s+sb}{`}\PYG{l+s+sb}{captures }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{PIECE\PYGZus{}NAMES}\PYG{p}{[}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{captured}\PYG{p}{]}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{`}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{promotion}\PYG{p}{)}\PYG{+w}{ }\PYG{n+nx}{parts}\PYG{p}{.}\PYG{n+nx}{push}\PYG{p}{(}\PYG{l+s+sb}{`}\PYG{l+s+sb}{promotes to }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{PIECE\PYGZus{}NAMES}\PYG{p}{[}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{promotion}\PYG{p}{]}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{`}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{flags}\PYG{p}{.}\PYG{n+nx}{includes}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}k\PYGZdq{}}\PYG{p}{)}\PYG{+w}{ }\PYG{o}{||}\PYG{+w}{ }\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{flags}\PYG{p}{.}\PYG{n+nx}{includes}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}q\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}
+\PYG{+w}{    }\PYG{n+nx}{parts}\PYG{p}{[}\PYG{l+m+mf}{0}\PYG{p}{]}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{flags}\PYG{p}{.}\PYG{n+nx}{includes}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}k\PYGZdq{}}\PYG{p}{)}\PYG{+w}{ }\PYG{o}{?}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}castles kingside\PYGZdq{}}\PYG{+w}{ }\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}castles queenside\PYGZdq{}}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{san}\PYG{p}{.}\PYG{n+nx}{endsWith}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}\PYGZsh{}\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{+w}{ }\PYG{n+nx}{parts}\PYG{p}{.}\PYG{n+nx}{push}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}checkmate\PYGZdq{}}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{else}\PYG{+w}{ }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{san}\PYG{p}{.}\PYG{n+nx}{endsWith}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}+\PYGZdq{}}\PYG{p}{)}\PYG{p}{)}\PYG{+w}{ }\PYG{n+nx}{parts}\PYG{p}{.}\PYG{n+nx}{push}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}gives check\PYGZdq{}}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{return}\PYG{+w}{ }\PYG{n+nx}{parts}\PYG{p}{.}\PYG{n+nx}{join}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}, \PYGZdq{}}\PYG{p}{)}\PYG{p}{;}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ключ опции --- SAN (\texttt{e4}, \texttt{Nf3}, \texttt{O-O}), то есть то, что потом нужно передать обратно в игровой движок. Описание опции --- короткий текст для модели: какая фигура идёт, откуда, куда, есть ли взятие, превращение, рокировка или шах. Это важная деталь: модель выбирает по ключам, но описание делает варианты различимыми как обычный текст состояния/критерия. Плохое описание превращает задачу в угадывание по именам ключей.
+
+\begin{kevcallout}{Практика}{practice}
+Если вы переносите этот паттерн на свою задачу, разделяйте «машинный идентификатор» и «человеческое описание». Идентификатор должен быть стабильным и удобным для кода; описание --- объяснять, что этот вариант означает.
+\end{kevcallout}
+
+\section{Состояние позиции}
+
+Состояние в \texttt{/chess} --- не картинка доски и не PGN сам по себе, а структурированный объект. Функция \texttt{positionState} собирает то, что полезно для решения:
+
+\begin{kevcodebox}{TypeScript}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{export}\PYG{+w}{ }\PYG{k+kd}{function}\PYG{+w}{ }\PYG{n+nx}{positionState}\PYG{p}{(}\PYG{n+nx}{chess}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{Chess}\PYG{p}{)}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{side}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{chess}\PYG{p}{.}\PYG{n+nx}{turn}\PYG{p}{(}\PYG{p}{)}\PYG{+w}{ }\PYG{o}{===}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}w\PYGZdq{}}\PYG{+w}{ }\PYG{o}{?}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}White\PYGZdq{}}\PYG{+w}{ }\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Black\PYGZdq{}}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{history}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{chess}\PYG{p}{.}\PYG{n+nx}{history}\PYG{p}{(}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{moves}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{history}\PYG{p}{.}\PYG{n+nx}{length}
+\PYG{+w}{    }\PYG{o}{?}\PYG{+w}{ }\PYG{n+nx}{history}\PYG{p}{.}\PYG{n+nx}{map}\PYG{p}{(}\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nx}{i}\PYG{p}{)}\PYG{+w}{ }\PYG{p}{=\PYGZgt{}}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{i}\PYG{+w}{ }\PYG{o}{\PYGZpc{}}\PYG{+w}{ }\PYG{l+m+mf}{2}\PYG{+w}{ }\PYG{o}{===}\PYG{+w}{ }\PYG{l+m+mf}{0}\PYG{+w}{ }\PYG{o}{?}\PYG{+w}{ }\PYG{l+s+sb}{`}\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{i}\PYG{+w}{ }\PYG{o}{/}\PYG{+w}{ }\PYG{l+m+mf}{2}\PYG{+w}{ }\PYG{o}{+}\PYG{+w}{ }\PYG{l+m+mf}{1}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{. }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{m}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{`}\PYG{+w}{ }\PYG{o}{:}\PYG{+w}{ }\PYG{n+nx}{m}\PYG{p}{)}\PYG{p}{)}\PYG{p}{.}\PYG{n+nx}{join}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{} \PYGZdq{}}\PYG{p}{)}
+\PYG{+w}{    }\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}(game start)\PYGZdq{}}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{return}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nx}{game}\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}chess\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{side\PYGZus{}to\PYGZus{}move}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{side}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{board}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{chess.ascii}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{fen}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{chess.fen}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{moves\PYGZus{}so\PYGZus{}far}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{moves}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{in\PYGZus{}check}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{chess.inCheck}\PYG{p}{(}\PYG{p}{)}\PYG{p}{,}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}\PYG{p}{;}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь есть несколько слоёв одной и той же информации. \texttt{board} даёт локальную картину: где стоят фигуры прямо сейчас. \texttt{fen} --- компактное формальное описание позиции, включая очередь хода, права на рокировку, поле en passant и счётчики. \texttt{moves\_so\_far} добавляет историю, а \texttt{side\_to\_move} и \texttt{in\_check} делают очевидные признаки явными, чтобы модель не вытаскивала их только из FEN.
+
+Это не единственный возможный формат. Можно было бы отправить только FEN, только ASCII-доску или только список ходов. Но у state есть практическая цель: дать модели достаточно контекста и при этом не тратить бюджет токенов на шум. Структурированный JSON здесь удобен, потому что Kev всё равно превращает объект в размеченный текст через общий API-контракт.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Поле
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Зачем оно в state
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Риск, если оставить только его
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{board} & Наглядная геометрия позиции & ASCII труднее читать, чем FEN, для длинных тактических линий \\
+\texttt{fen} & Полное формальное состояние & Модель может хуже «видеть» локальную картину без доски \\
+\texttt{moves\_so\_far} & Контекст последних решений & История растёт и съедает токены \\
+\texttt{side\_to\_move} & Явная цель выбора & Можно извлечь из FEN, но проще дать прямо \\
+\texttt{in\_check} & Сигнал о жёстком ограничении & Без него модель всё равно увидит шах по доске/FEN, но менее явно \\
+\end{longtable}
+
+\section{Два вопроса в одном проходе}
+
+Один запрос в \texttt{/chess} содержит два вопроса: \texttt{move} типа \texttt{choice} и \texttt{evaluation} типа \texttt{score}. Они делят одно и то же состояние, но не видят ответы друг друга --- это обычная изоляция веток вопросов в System One.
+
+\begin{kevcodebox}{TypeScript}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{export}\PYG{+w}{ }\PYG{k+kd}{function}\PYG{+w}{ }\PYG{n+nx}{buildRequest}\PYG{p}{(}\PYG{n+nx}{chess}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{Chess}\PYG{p}{)}\PYG{o}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nx}{req}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{SystemOneRequest}\PYG{p}{;}\PYG{+w}{ }\PYG{n+nx}{legal}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{Move}\PYG{p}{[}\PYG{p}{]}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{legal}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{chess}\PYG{p}{.}\PYG{n+nx}{moves}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nx}{verbose}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{true}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{side}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{chess}\PYG{p}{.}\PYG{n+nx}{turn}\PYG{p}{(}\PYG{p}{)}\PYG{+w}{ }\PYG{o}{===}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}w\PYGZdq{}}\PYG{+w}{ }\PYG{o}{?}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}White\PYGZdq{}}\PYG{+w}{ }\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Black\PYGZdq{}}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{criteria}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{Record}\PYG{o}{\PYGZlt{}}\PYG{k+kt}{string}\PYG{p}{,}\PYG{+w}{ }\PYG{k+kt}{string}\PYG{o}{\PYGZgt{}}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{p}{\PYGZcb{}}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{for}\PYG{+w}{ }\PYG{p}{(}\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{m}\PYG{+w}{ }\PYG{k}{of}\PYG{+w}{ }\PYG{n+nx}{legal}\PYG{p}{)}\PYG{+w}{ }\PYG{n+nx}{criteria}\PYG{p}{[}\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{san}\PYG{p}{]}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{describeMove}\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{return}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nx}{legal}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{req}\PYG{o}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nx}{state}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{positionState}\PYG{p}{(}\PYG{n+nx}{chess}\PYG{p}{)}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nx}{model}\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}kev\PYGZhy{}latest\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nx}{questions}\PYG{o}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{        }\PYG{n+nx}{move}\PYG{o}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{          }\PYG{k+kr}{type}\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{          }\PYG{n+nx}{instructions}\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+sb}{`}\PYG{l+s+sb}{You are playing }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{side}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{. Choose the best legal move for }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nx}{side}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{ in this position. Prefer captures of undefended pieces, checks that win material, and moves that develop pieces toward the center.}\PYG{l+s+sb}{`}\PYG{p}{,}
+\PYG{+w}{          }\PYG{n+nx}{criteria}\PYG{p}{,}
+\PYG{+w}{        }\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{+w}{        }\PYG{n+nx}{evaluation}\PYG{o}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{          }\PYG{k+kr}{type}\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{          }\PYG{n+nx}{instructions}\PYG{o}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Who is better in this position, before the move is played?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{          }\PYG{n+nx}{criteria}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{EVAL\PYGZus{}LEVELS}\PYG{p}{,}
+\PYG{+w}{        }\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}\PYG{p}{;}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{move} --- действие. Его критерии динамические: на каждом ходе это другой список SAN. \texttt{evaluation} --- грубая оценка позиции по шкале из пяти уровней от «чёрные явно выигрывают» до «белые явно выигрывают». Такая оценка полезна в UI, но её нельзя читать как центрипешечную оценку Stockfish. Это ожидание по дискретным уровням \texttt{score}, а не дерево анализа.
+
+\begin{kevcallout}{Под капотом}{accent}
+Один HTTP-запрос с двумя вопросами экономит и сетевой overhead, и повторную работу по state. На стороне Kev state кодируется как общий префикс, а ветки вопросов считаются изолированно. Для шахмат это удобно: оценка позиции объясняет распределение ходов человеку, но не становится скрытым каналом, через который \texttt{evaluation} «подсказывает» \texttt{move}.
+\end{kevcallout}
+
+\section{От ответа модели к ходу на доске}
+
+Сетевой слой плейграунда минимальный: \texttt{playground/src/lib/kev.ts} отправляет JSON в \texttt{/kev/v1/systemone}, то есть в Next.js proxy, который переписывает путь на FastAPI-сервер Kev. На стороне шахматного кода ответ проверяется и нормализуется:
+
+\begin{kevcodebox}{TypeScript}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{export}\PYG{+w}{ }\PYG{k}{async}\PYG{+w}{ }\PYG{k+kd}{function}\PYG{+w}{ }\PYG{n+nx}{askModel}\PYG{p}{(}\PYG{n+nx}{chess}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{Chess}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nx}{sample}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{k+kc}{false}\PYG{p}{)}\PYG{o}{:}\PYG{+w}{ }\PYG{n+nb}{Promise}\PYG{o}{\PYGZlt{}}\PYG{n+nx}{ModelMove}\PYG{o}{\PYGZgt{}}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nx}{req}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nx}{legal}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{buildRequest}\PYG{p}{(}\PYG{n+nx}{chess}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{r}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{SystemOneResponse}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{k}{await}\PYG{+w}{ }\PYG{n+nx}{api}\PYG{p}{.}\PYG{n+nx}{systemOne}\PYG{p}{(}\PYG{n+nx}{req}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{a}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{r}\PYG{p}{.}\PYG{n+nx}{answers}\PYG{p}{.}\PYG{n+nx}{move}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k+kd}{const}\PYG{+w}{ }\PYG{n+nx}{e}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{r}\PYG{p}{.}\PYG{n+nx}{answers}\PYG{p}{.}\PYG{n+nx}{evaluation}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{a}\PYG{p}{.}\PYG{k+kr}{type}\PYG{+w}{ }\PYG{o}{!==}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{+w}{ }\PYG{o}{||}\PYG{+w}{ }\PYG{n+nx}{e}\PYG{p}{.}\PYG{k+kr}{type}\PYG{+w}{ }\PYG{o}{!==}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{)}\PYG{+w}{ }\PYG{k}{throw}\PYG{+w}{ }\PYG{o+ow}{new}\PYG{+w}{ }\PYG{n+ne}{Error}\PYG{p}{(}\PYG{l+s+s2}{\PYGZdq{}unexpected answer types\PYGZdq{}}\PYG{p}{)}\PYG{p}{;}
+
+\PYG{+w}{  }\PYG{k+kd}{let}\PYG{+w}{ }\PYG{n+nx}{san}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{a}\PYG{p}{.}\PYG{n+nx}{choice}\PYG{p}{;}
+\PYG{+w}{  }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{sample}\PYG{p}{)}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{k+kd}{let}\PYG{+w}{ }\PYG{n+nx}{u}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nb}{Math}\PYG{p}{.}\PYG{n+nx}{random}\PYG{p}{(}\PYG{p}{)}\PYG{p}{;}
+\PYG{+w}{    }\PYG{k}{for}\PYG{+w}{ }\PYG{p}{(}\PYG{k+kd}{const}\PYG{+w}{ }\PYG{p}{[}\PYG{n+nx}{k}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nx}{p}\PYG{p}{]}\PYG{+w}{ }\PYG{k}{of}\PYG{+w}{ }\PYG{n+nb}{Object}\PYG{p}{.}\PYG{n+nx}{entries}\PYG{p}{(}\PYG{n+nx}{a}\PYG{p}{.}\PYG{n+nx}{probabilities}\PYG{p}{)}\PYG{p}{)}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nx}{u}\PYG{+w}{ }\PYG{o}{\PYGZhy{}=}\PYG{+w}{ }\PYG{n+nx}{p}\PYG{p}{;}
+\PYG{+w}{      }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{n+nx}{u}\PYG{+w}{ }\PYG{o}{\PYGZlt{}=}\PYG{+w}{ }\PYG{l+m+mf}{0}\PYG{p}{)}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{+w}{ }\PYG{n+nx}{san}\PYG{+w}{ }\PYG{o}{=}\PYG{+w}{ }\PYG{n+nx}{k}\PYG{p}{;}\PYG{+w}{ }\PYG{k}{break}\PYG{p}{;}\PYG{+w}{ }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{k}{if}\PYG{+w}{ }\PYG{p}{(}\PYG{o}{!}\PYG{n+nx}{legal}\PYG{p}{.}\PYG{n+nx}{some}\PYG{p}{(}\PYG{p}{(}\PYG{n+nx}{m}\PYG{p}{)}\PYG{+w}{ }\PYG{p}{=\PYGZgt{}}\PYG{+w}{ }\PYG{n+nx}{m}\PYG{p}{.}\PYG{n+nx}{san}\PYG{+w}{ }\PYG{o}{===}\PYG{+w}{ }\PYG{n+nx}{san}\PYG{p}{)}\PYG{p}{)}
+\PYG{+w}{    }\PYG{k}{throw}\PYG{+w}{ }\PYG{o+ow}{new}\PYG{+w}{ }\PYG{n+ne}{Error}\PYG{p}{(}\PYG{l+s+sb}{`}\PYG{l+s+sb}{model returned }\PYG{l+s+si}{\PYGZdl{}\PYGZob{}}\PYG{n+nb}{JSON}\PYG{p}{.}\PYG{n+nx}{stringify}\PYG{p}{(}\PYG{n+nx}{san}\PYG{p}{)}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+sb}{, which is not a legal move here}\PYG{l+s+sb}{`}\PYG{p}{)}\PYG{p}{;}
+
+\PYG{+w}{  }\PYG{k}{return}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nx}{san}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{probabilities}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{a.probabilities}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{confidence}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{a.confidence}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{evaluation}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{e.score}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{evalConfidence}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{e.confidence}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{evalProbabilities}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{e.probabilities}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{latency\PYGZus{}ms}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{r.latency\PYGZus{}ms}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{input\PYGZus{}tokens}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{r.usage.input\PYGZus{}tokens}\PYG{p}{,}
+\PYG{+w}{    }\PYG{n+nx}{n\PYGZus{}legal}\PYG{o}{:}\PYG{+w}{ }\PYG{k+kt}{legal.length}\PYG{p}{,}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}\PYG{p}{;}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь видно два режима принятия решения. По умолчанию берётся \texttt{a.choice} --- argmax по вероятностям. В режиме \texttt{Sample\ from\ distribution} код сэмплирует SAN по распределению \texttt{probabilities}. Первый режим детерминированнее и удобен для отладки. Второй делает самоигру разнообразнее, но он же превращает слабую калибровку в случайные ошибки.
+
+Проверка \texttt{legal.some(...)} выглядит избыточной, потому что варианты и так были построены из легальных ходов. Но она полезна как граница доверия: UI принимает только ход, который валиден в текущей позиции. В \texttt{ChessGame} это правило доведено до конца: \texttt{applyMove} отклоняет ход, если игра уже ушла вперёд, партия закончилась или SAN не легален в позиции, для которой он был выбран.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не путайте «модель выбрала из списка» и «модель понимает шахматы». Список ограничивает пространство ответов, но не гарантирует качества. Модель может уверенно предпочесть плохой легальный ход. Поэтому шахматный пример так полезен для обучения: он отделяет синтаксическую корректность от содержательной.
+\end{kevcallout}
+
+\section{Как читать экран шахматного демо}
+
+Интерфейс показывает не только ход, но и две панели распределений. Панель \texttt{move} --- это верхние вероятности по легальным ходам; панель \texttt{evaluation} --- вероятности по пяти уровням позиционной оценки. Такой вид важнее, чем одна строка «модель сыграла Nf3».
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Что видно в UI
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как читать
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что это не значит
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{choice} / выбранный SAN & Самый вероятный ход после softmax & Что ход объективно лучший \\
+\texttt{probabilities} по ходам & Форма неопределённости между альтернативами & Что это частоты идеальной игры \\
+\texttt{confidence} у choice & Нормализованный отрыв лидера от равномерного распределения & Что это калиброванная точность на шахматах \\
+\texttt{score} по оценке & Ожидаемое значение по уровням шкалы & Что это точная оценка в пешках \\
+\texttt{latency\_ms}, \texttt{input\_tokens} & Стоимость одного решения на текущем сервере & Что такая же задержка будет на любом железе \\
+\end{longtable}
+
+В \texttt{ChessGame} есть три режима: модель против модели, человек играет белыми, человек играет чёрными. Есть кнопки \texttt{Play}, \texttt{Step}, \texttt{Undo}, \texttt{New\ game} и переключатель сэмплирования. История игр хранится в \texttt{localStorage} браузера, а при загрузке старые записи аккуратно переигрываются через \texttt{replay}, чтобы в список не попали нелегальные или повреждённые ходы.
+
+Для наблюдения полезна именно последовательность действий:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+1. Откройте /chess при запущенном kev.serve.
+2. Нажмите Step и посмотрите не только на ход, но и на top\PYGZhy{}N вероятностей.
+3. Включите Sample from distribution и сравните разнообразие партий.
+4. Переключите режим на игру против модели и сделайте намеренно резкий ход.
+5. Посмотрите, изменился ли score и стала ли вероятность ходов более плоской.
+\end{Verbatim}
+\end{kevcodebox}
+
+Эта процедура не даёт «бенчмарк шахматной силы». Она даёт ощущение того, как модель распределяет массу вероятности и как UI превращает распределение в действие.
+
+\section{Турнир, метрики и ограничения}
+
+Если хочется оценивать шахматную игру количественно, недостаточно смотреть на красивую партию. Нужен протокол. Минимальный протокол для этого демо выглядит так: фиксировать модель, режим выбора (\texttt{argmax} или sampling), число партий, контроль времени на стороне приложения, начальные позиции и набор соперников. Соперником может быть другой чекпоинт Kev, случайный легальный ход или внешний движок.
+
+Результаты такого турнира нужно маркировать честно. Например, фраза «в локальном прогоне на 20 партиях Kev-4B обыграл случайный выбор в 18 партиях» допустима только если вы реально сделали этот прогон и сохранили журнал партий, дату, машину и настройки. Без такого артефакта в книге можно давать только методику, а не число.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Метрика
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что считать
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что покажет
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Доля легальных ответов & Сколько ответов прошло проверку \texttt{san} & Надёжность интерфейса и формата \\
+Результат партии & Победа/ничья/поражение по \texttt{chess.js} & Игровой исход, но не причину ошибок \\
+Средняя confidence выбранного хода & Среднее по ходам & Насколько модель «решительна» \\
+Энтропия top-N & Насколько плоское распределение & Есть ли у модели чёткий предпочтительный план \\
+Совпадение с внешним движком & Доля ходов, совпавших с сильным baseline & Грубая оценка качества, если baseline зафиксирован \\
+\end{longtable}
+
+Самое важное ограничение --- предметная. Kev не учился играть в шахматы. Его сильная сторона в этом демо --- не шахматная сила, а дисциплина интерфейса: закрытый список вариантов, вероятности, проверка легальности, совместимость с обычным HTTP-клиентом. Если нужен сильный шахматный игрок, берите шахматный движок. Если нужна демонстрация того, как decision model принимает решение в среде с формальными правилами, шахматы подходят идеально.
+
+Второе ограничение --- длина и форма контекста. История партии растёт, ASCII-доска и FEN занимают токены, а число легальных ходов меняется от позиции к позиции. Сервер Kev выдерживает большие контексты лучше, чем учебные 384 токена, но это не означает, что любая длинная партия будет оценена одинаково хорошо. Для длинных сессий полезно логировать \texttt{input\_tokens}, \texttt{latency\_ms}, выбранный ход и топ вероятностей.
+
+Третье ограничение --- интерпретация \texttt{score}. Оценка «кто лучше» --- отдельный question, а не доказательство. Она может быть полезна для UI и для анализа ошибок, но не должна автоматически управлять ставкой, подсказкой пользователю или автоматическим завершением партии.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Запустите \texttt{kev.serve} и плейграунд, откройте \texttt{/chess}, сделайте 10 ходов в режиме \texttt{Step}. Для каждого хода запишите выбранный SAN, \texttt{confidence}, \texttt{latency\_ms} и число легальных ходов.
+\item
+  Измените локально инструкцию в \texttt{buildRequest}, убрав подсказки про взятия и развитие фигур. Сыграйте короткую партию и сравните, стало ли распределение более плоским.
+\item
+  Включите \texttt{Sample\ from\ distribution} и сыграйте три партии модель против модели. Отличаются ли они по длине и результату? Не делайте выводов о силе модели без протокола.
+\item
+  Добавьте в состояние только \texttt{fen} и уберите \texttt{board}/\texttt{moves\_so\_far}. Проверьте, как изменится размер \texttt{input\_tokens} в ответе.
+\item
+  Реализуйте внешний скрипт, который для фиксированной позиции вызывает \texttt{/v1/systemone} напрямую и печатает top-5 ходов. Используйте тот же формат \texttt{state/questions}, что строит \texttt{buildRequest}.
+\item
+  Спроектируйте турнир Kev-4B против случайного легального хода: сколько партий нужно, как фиксировать seed, какие поля сохранять в журнал и почему одной партии недостаточно.
+\item
+  Предложите свой домен, где действие выбирается из легального списка (маршрутизация тикетов, допустимые SQL-операции, ходы в игре). Опишите state, критерии choice и одну score-оценку.
+\end{enumerate}

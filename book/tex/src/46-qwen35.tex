@@ -1,0 +1,226 @@
+Kev не обучает языковую модель с нуля. Он берёт готовый backbone (в текущей линейке --- Qwen3.5) и добавляет поверх него decision-head: токенизацию с ролями, mask/row-form, pointer head, calibration. Поэтому архитектура Qwen3.5 важна не «для общего развития», а напрямую: от неё зависят память, скорость, контекст, формат маски и то, почему hybrid-модели Kev запускает в row form.
+
+Эта глава описывает Qwen3.5 как backbone для decision-модели. Мы опираемся на публичные артефакты: карточки моделей Hugging Face, официальный блог Qwen, технические разборы и конфиги (\texttt{config.json}/model card). В GitHub-репозитории \texttt{QwenLM/Qwen3.8} в основном индекс/README/workflows, поэтому конкретные поля implementation-level для Qwen3.5 удобнее проверять по HF model artifacts и pinned revision.
+
+\section{Что такое Qwen3.5 в контексте Kev}
+
+Qwen3.5 --- семейство моделей (dense и MoE, text и multimodal варианты). Для Kev важна текстовая causal-LM часть: она превращает токены в скрытые состояния \(h_t\), а Kev уже поверх этих состояний считает logits вариантов.
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+Qwen3.5 backbone
+  tokens + mask/positions
+        |
+        v
+  hidden states h\PYGZus{}1..h\PYGZus{}L
+        |
+        v
+Kev pointer head (query=\PYGZlt{}decide\PYGZgt{}, keys=option spans)
+        |
+        v
+  logits/probabilities over options
+\end{Verbatim}
+\end{kevcodebox}
+
+То есть Qwen3.5 отвечает на вопрос «как понять контекст», а Kev --- «как превратить понимание в выбор варианта».
+
+\section{Главная архитектурная идея: hybrid attention}
+
+По официальным материалам Qwen и карточкам моделей, Qwen3.5 использует гибрид \textbf{Gated DeltaNet + Gated Attention}. Линейные/DeltaNet слои дёшевле на длинном контексте, а полные attention-слои сохраняют точность выборочного доступа к прошлым токенам.
+
+Типичный паттерн (для dense 0.8B/4B/9B в model card): 3 слоя DeltaNet на 1 слой полного attention (соотношение 3:1).
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+пример layout (идея):
+[DeltaNet, DeltaNet, DeltaNet, FullAttention] x N
+\end{Verbatim}
+\end{kevcodebox}
+
+В карточке Qwen3.5-4B-Base это видно прямо в конфиге: \texttt{layer\_types} содержит повторяющийся паттерн \texttt{linear\_attention}, \texttt{linear\_attention}, \texttt{linear\_attention}, \texttt{full\_attention}.
+
+Фрагмент (смысловой, из публичного \texttt{config.json}):
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}model\PYGZus{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}qwen3\PYGZus{}5\PYGZus{}text\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}hidden\PYGZus{}size\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{2560}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}num\PYGZus{}hidden\PYGZus{}layers\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{32}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}layer\PYGZus{}types\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}
+\PYG{+w}{    }\PYG{l+s+s2}{\PYGZdq{}linear\PYGZus{}attention\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}linear\PYGZus{}attention\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}linear\PYGZus{}attention\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}full\PYGZus{}attention\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{    }\PYG{l+s+s2}{\PYGZdq{}...\PYGZdq{}}
+\PYG{+w}{  }\PYG{p}{],}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}linear\PYGZus{}conv\PYGZus{}kernel\PYGZus{}dim\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{4}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}linear\PYGZus{}num\PYGZus{}key\PYGZus{}heads\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{16}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}linear\PYGZus{}num\PYGZus{}value\PYGZus{}heads\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{16}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}linear\PYGZus{}key\PYGZus{}head\PYGZus{}dim\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{128}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}linear\PYGZus{}value\PYGZus{}head\PYGZus{}dim\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{128}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}num\PYGZus{}attention\PYGZus{}heads\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{16}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}num\PYGZus{}key\PYGZus{}value\PYGZus{}heads\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{4}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}head\PYGZus{}dim\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{256}\PYG{p}{,}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}max\PYGZus{}position\PYGZus{}embeddings\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{262144}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Комментарий к полям:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{layer\_types} --- главный признак hybrid: есть \texttt{linear\_attention} и \texttt{full\_attention}.
+\item
+  \texttt{linear\_*} --- параметры DeltaNet/linear-attention блоков.
+\item
+  \texttt{num\_attention\_heads}/\texttt{num\_key\_value\_heads}/\texttt{head\_dim} --- параметры full attention (GQA).
+\item
+  \texttt{max\_position\_embeddings} --- верхняя граница позиционного диапазона модели (не означает, что ваш runtime/VRAM выдержит такой контекст).
+\end{itemize}
+
+\section{Почему hybrid важен для Kev}
+
+Для обычного full-attention decoder packed block-causal mask работает естественно: запрещённый ключ не участвует в attention. Для DeltaNet/linear-attention слоёв есть внутреннее recurrent состояние, которое обновляется при проходе по токенам.
+
+Следствие для Kev:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+full attention only  \PYGZhy{}\PYGZgt{} можно packed block\PYGZhy{}causal mask
+hybrid (есть DeltaNet) \PYGZhy{}\PYGZgt{} нужен row form (state + одна question branch)
+\end{Verbatim}
+\end{kevcodebox}
+
+В коде Kev это выражено прямо:
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} kev/model.py}
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{is\PYGZus{}hybrid}\PYG{p}{(}\PYG{n}{config}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} Если в конфиге есть linear\PYGZus{}attention слои, backbone гибридный.}
+    \PYG{k}{return} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{linear\PYGZus{}attention}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{in} \PYG{n+nb}{set}\PYG{p}{(}\PYG{n+nb}{getattr}\PYG{p}{(}\PYG{n}{config}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{layer\PYGZus{}types}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{k+kc}{None}\PYG{p}{)} \PYG{o+ow}{or} \PYG{p}{[}\PYG{p}{]}\PYG{p}{)}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{rows\PYGZus{}form}\PYG{p}{(}\PYG{n+nb+bp}{self}\PYG{p}{,} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{:}
+    \PYG{c+c1}{\PYGZsh{} Gated DeltaNet не может честно соблюдать packed block\PYGZhy{}causal mask,}
+    \PYG{c+c1}{\PYGZsh{} поэтому для hybrid используем отдельные row\PYGZhy{}прогоны.}
+    \PYG{k}{return} \PYG{n+nb+bp}{self}\PYG{o}{.}\PYG{n}{hybrid} \PYG{o+ow}{or} \PYG{n+nb}{max}\PYG{p}{(}\PYG{p}{(}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{e}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{ids}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{)} \PYG{k}{for} \PYG{n}{e} \PYG{o+ow}{in} \PYG{n}{encs}\PYG{p}{)}\PYG{p}{,} \PYG{n}{default}\PYG{o}{=}\PYG{l+m+mi}{0}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{SERVE\PYGZus{}MAX\PYGZus{}PACKED}
+\end{Verbatim}
+\end{kevcodebox}
+
+Это не «оптимизация», а условие корректности изоляции вопросов.
+
+\section{Dense и MoE варианты}
+
+Семейство Qwen3.5 включает dense и MoE-модели. Например, большие MoE-модели используют sparse activation (активна только часть экспертов на токен), а dense модели проще по deployment.
+
+Для книги полезно различать:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Вариант
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что означает
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что важно для Kev
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Dense (0.8B/4B/9B) & Все параметры активны на токен & Проще считать latency/VRAM, проще локальный деплой \\
+MoE (например 35B-A3B) & Всего параметров много, активно мало & Дешевле полного dense по активным параметрам, но сложнее по памяти/инфраструктуре \\
+\end{longtable}
+
+Даже когда active params малы, VRAM может быть большим из-за хранения всех expert weights.
+
+\section{Текст, multimodal и что использует Kev}
+
+Qwen3.5 семейство включает multimodal модели. У них в конфиге есть текстовая и vision части (\texttt{text\_config}, \texttt{vision\_config} и т.п.). Kev как decision runtime использует текстовый backbone и скрытые состояния текста; vision tower не является смысловым центром decision-head.
+
+Практическое правило:
+
+\begin{itemize}
+\tightlist
+\item
+  смотреть \texttt{model\_type}, \texttt{architectures}, \texttt{text\_config};
+\item
+  проверять tokenizer/chat template той же ревизии;
+\item
+  не путать multimodal checkpoint с текстовым fine-tune контрактом.
+\end{itemize}
+
+\section{Что читать в карточке модели перед экспериментом}
+
+Минимальный чеклист:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Revision/commit} модели на HF.
+\item
+  \textbf{\texttt{config.json}}: \texttt{layer\_types}, размеры hidden/heads, контекст.
+\item
+  \textbf{Tokenizer} и special tokens.
+\item
+  \textbf{Generation config} (для генеративного использования) --- но помнить, что Kev не генеративный.
+\item
+  \textbf{Лицензия} и ограничения использования.
+\item
+  \textbf{Hardware/VRAM требования} для нужного dtype/runtime.
+\end{enumerate}
+
+Для Kev особенно важны пункты 1--3: они влияют на encode/rows/shape совместимость.
+
+\section{Ограничения и как писать о Qwen честно}
+
+\begin{itemize}
+\tightlist
+\item
+  Не утверждать «мы прочитали training data Qwen», если её нет в открытом доступе.
+\item
+  Не путать open-weight и fully open.
+\item
+  Для архитектурных утверждений ссылаться на model card/config/официальный пост.
+\item
+  Для чисел latency/VRAM указывать железо, dtype, контекст, revision.
+\end{itemize}
+
+\section*{Источники}
+
+\begin{itemize}
+\tightlist
+\item
+  Qwen3.5-4B-Base model card / config: https://huggingface.co/Qwen/Qwen3.5-4B-Base
+\item
+  Qwen3.5 официальный блог: https://qwen.ai/blog?id=qwen3.5
+\item
+  Qwen3.5 README (QwenLM): https://github.com/QwenLM/Qwen3.5
+\item
+  Habr: «Вышли младшие модели Qwen-3.5 --- и 9B-версия обходит ИИ в 13 раз крупнее» --- https://habr.com/ru/amp/publications/1005612/
+\item
+  Habr: «Qwen 3.5 Medium --- серия средних моделей\ldots» --- https://habr.com/ru/articles/1003280/
+\item
+  Google Developers Blog: Systems Engineering Playbook for Qwen 3.5 --- https://developers.googleblog.com/en/systems-engineering-playbook-optimizing-qwen-35-397b-moe-for-high-throughput-inference-on-cloud-tpu/
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Откройте \texttt{config.json} Qwen3.5-4B-Base и найдите \texttt{layer\_types}. Какой паттерн внимания используется?
+\item
+  Почему наличие \texttt{linear\_attention} меняет выбор packed/row form в Kev?
+\item
+  Чем отличается «max context в конфиге» от «контекста, который вы реально можете прогнать»?
+\item
+  Сравните dense и MoE варианты Qwen3.5: какие риски деплоя есть у MoE?
+\item
+  Какие поля нужно зафиксировать, чтобы воспроизводимо сослаться на архитектуру модели?
+\end{enumerate}

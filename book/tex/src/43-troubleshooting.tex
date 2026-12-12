@@ -1,0 +1,402 @@
+Хорошая ошибка экономит час. Плохая --- съедает день, потому что сообщение говорит о симптоме, а не о причине: \texttt{CUDA\ out\ of\ memory} не различает fp32-веса, KV-кэш и буферы батча; \texttt{suite\ checksum\ mismatch} не говорит, что вы распаковали JSONL с CRLF; \texttt{PermissionError} на приватном зеркале выглядит как «файла нет». Эта глава --- карта от симптома к причине и проверке. Она не заменяет чтение кода, но избавляет от самых дорогих кругов.
+
+Все команды ниже запускаются из корня репозитория, если не сказано иное. Для серверных проверок нужен поднятый \texttt{kev.serve}; для тестов --- либо сервер, либо чекпоинт в \texttt{runs/}, как указано в docstring теста.
+
+\section{Быстрая таблица}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Симптом
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вероятная причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Первая проверка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Лечение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{uv\ sync} не ставится или долго & конфликт extras/сеть & \texttt{uv\ run\ python\ -V} & \texttt{uv\ sync\ -\/-extra\ serve}; для книги \texttt{-\/-no-project} \\
+\texttt{CUDA\ out\ of\ memory} при загрузке & fp32-веса + merge & \texttt{nvidia-smi}, dtype в \texttt{/v1/models} & \texttt{KEV\_DTYPE=bf16}, меньшая модель \\
+OOM во время шага & batch/accum, длина state & размер самого длинного record & \texttt{-\/-batch\ 1}, \texttt{-\/-accum}, \texttt{-\/-checkpointing\ 1} \\
+\texttt{-\/-dtype\ bf16\ requires\ -\/-device\ cuda} & bf16 autocast только CUDA & аргументы запуска & \texttt{-\/-device\ cuda} или \texttt{-\/-dtype\ fp32} \\
+Тормозит на Mac & torch вместо MLX & \texttt{/v1/models} backend & \texttt{uv\ sync\ -\/-extra\ serve}, \texttt{KEV\_BACKEND=auto} \\
+\texttt{fla} version error & fused-ядра требуют 0.5.2 & \texttt{pip\ show\ flash-linear-attention} & поставить 0.5.2 или \texttt{KEV\_FUSED=0} \\
+CUDA graph capture failed & форма/память bucket'а & лог сервера & \texttt{KEV\_CUDA\_GRAPHS=0}, bucket остаётся eager \\
+\texttt{hf\ auth\ login} / \texttt{PermissionError} & приватное зеркало & \texttt{hf\ auth\ whoami} & войти аккаунтом с доступом \\
+\texttt{suite\ checksum\ mismatch} & изменённый/битый partition & \texttt{sha256sum} файла & перекачать partition, не править вручную \\
+Первый запрос 35 с & cold start контейнера & логи Modal & это норма; \texttt{KEV\_MIN\_CONTAINERS=1} \\
+ECE хуже отчёта & другая температура/данные & \texttt{head.pt{[}"temperature"{]}} & \texttt{KEV\_TEMPERATURE} или перекалибровать \\
+\texttt{non-finite\ training\ loss} & LR, bf16, битые данные & \texttt{training\_metrics.json} & снизить LR, проверить записи \\
+\texttt{-\/-resume} не продолжает & другие аргументы/мир & \texttt{resume\_args} & те же аргументы и world size \\
+Контекст «не влезает» & 384/1024 при обучении & \texttt{ContextOverflow} в \texttt{rejected.json} & короче state или \texttt{-\/-max\_state} \\
+Ollama-модель не грузится & файл ≠ резидентная память & \texttt{ollama\ ps}, RAM & меньший квант, \texttt{num\_ctx} \\
+Порт 8009 занят & другой сервер/процесс & \texttt{ss\ -ltnp\ \textbackslash{}\textbar{}\ grep\ 8009} & \texttt{-\/-port\ 8010} или остановить процесс \\
+Loss не падает & метки, lr, позиции & \texttt{training\_metrics.json} & проверить \texttt{bool}/ключи, lr, \texttt{option\_pos} \\
+Всегда один класс & дисбаланс/утечка шаблона & confusion matrix & балансировать данные, проверить рендер \\
+\end{longtable}
+
+Дальше --- подробнее по группам.
+
+\section{Память: OOM при загрузке и при шаге}
+
+OOM при загрузке почти всегда означает, что вы просите fp32 там, где хватает bf16, или что LoRA сворачивается в fp32-копию. \texttt{LoadOptions.dtype} документирует цену: Kev-9B требовал 36 ГБ GPU-памяти, чтобы загрузиться с fp32-копией для merge. Слияние в bf16 делает то же самое без fp32-копии: дельта считается из fp32-адаптера, складывается в fp32 и округляется один раз в тип загрузки.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} что реально загружено}
+curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:8009/v1/models\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }grep\PYG{+w}{ }\PYGZhy{}E\PYG{+w}{ }\PYG{l+s+s1}{\PYGZsq{}backend|dtype|model\PYGZsq{}}
+
+\PYG{c+c1}{\PYGZsh{} точный путь намеренно дорогой: 9B в fp32}
+\PYG{n+nv}{KEV\PYGZus{}DTYPE}\PYG{o}{=}fp32\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}9b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v4/transfer\PYGZhy{}v4\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/oom\PYGZhy{}check
+\end{Verbatim}
+\end{kevcodebox}
+
+OOM во время шага --- это уже не веса, а активации, KV-кэш и буферы. Для обучения смотрите на \texttt{-\/-batch}, \texttt{-\/-accum}, \texttt{-\/-max\_state} и \texttt{-\/-checkpointing}. \texttt{-\/-checkpointing\ 1} включает gradient checkpointing: память экономится, время растёт. Для serving --- на \texttt{SERVE\_MAX\_PACKED} и число вопросов: row form ограничивает память одной максимальной строкой, но packed-проход на длинном запросе держит \texttt{L\ ×\ L} маску.
+
+\begin{kevcallout}{Ловушка}{trap}
+\texttt{output\_hidden\_states=True} на MPS взрывает память. Используйте \texttt{last\_hidden\_state} у bare-бэкбона (\texttt{.model}), а не полный вывод с hidden states. Это записано в AGENTS.md и стоит нескольких часов отладки у каждого, кто пишет свой инференс.
+\end{kevcallout}
+
+Если OOM случился в full-weight обучении 27B, проверьте не GPU, а host memory. Один GPU держит fp32-мастера и моменты AdamW в памяти хоста: около 12 байт на параметр, примерно 310 ГБ для 27B, плюс буферы и загрузчик. Восемь GPU через FSDP2 держат состояние на GPU, но хост всё равно хранит копию для resume-точки (\textasciitilde307 ГБ) и собранный чекпоинт (\textasciitilde51 ГБ). Это не ошибка конфигурации, а арифметика.
+
+\section{dtype и численные пути}
+
+\texttt{-\/-dtype\ bf16} в \texttt{kev.train} --- это autocast forward на CUDA, и он требует \texttt{-\/-device\ cuda}. На MPS или CPU команда завершится \texttt{-\/-dtype\ bf16\ requires\ -\/-device\ cuda}. На Mac обучение идёт в fp32; это медленнее, но корректно.
+
+\texttt{-\/-weights\_dtype\ bf16} --- другое: это тип замороженных/обучаемых весов бэкбона, и для full-weight он обязателен. Full-weight чекпоинт всегда грузится bf16 и несвёрнутым; \texttt{KEV\_DTYPE=fp32} его не «починит», а может не влезть.
+
+В serving bf16 --- умолчание на CUDA и MPS. README фиксирует цену: вероятности отличаются от fp32 не более чем на \textasciitilde0.03 на GPU и \textasciitilde0.05 на Mac, top-answer меняется примерно на одном вопросе из 300. Если вам нужен точный путь, \texttt{KEV\_DTYPE=fp32}; если нужна скорость, оставьте bf16 и не сравнивайте цифры с fp32-отчётом без поправки.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Что вы хотите
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Настройка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Где
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Точные числа отчёта & \texttt{KEV\_DTYPE=fp32}, \texttt{LoadOptions()} & benchmark, library \\
+Быстрый сервер & bf16 (умолчание) & \texttt{kev.serve} на GPU/Mac \\
+Обучение на CUDA & \texttt{-\/-dtype\ bf16\ -\/-device\ cuda} & \texttt{kev.train} \\
+Full-weight & \texttt{-\/-full\_ft\ 1\ -\/-weights\_dtype\ bf16} & \texttt{kev.train} \\
+27B serving & bf16, merged/fused & B200/H200/H100 80 ГБ \\
+\end{longtable}
+
+\section{Apple Silicon: MPS и MLX}
+
+На Apple Silicon есть два пути. Torch/MPS работает всегда, но гибридные Qwen3.5-базы на нём медленнее. MLX включается через \texttt{uv\ sync\ -\/-extra\ serve} (ставит \texttt{mlx-lm}) и backend \texttt{auto}; сервер выбирает его сам для гибридных чекпоинтов на MPS. \texttt{KEV\_BACKEND=torch} отключает MLX, \texttt{KEV\_BACKEND=mlx} форсирует.
+
+MLX отказывается от того, что не умеет, и это правильно:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Ошибка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{MLX\ backend\ is\ for\ the\ hybrid\ bases} & attention-only база (например, Qwen3) & \texttt{KEV\_BACKEND=torch} \\
+\texttt{MLX\ backend\ always\ merges} & \texttt{KEV\_MERGE=0} & merge или torch \\
+\texttt{option\_isolation\ needs\ the\ packed\ mask} & изоляция вариантов & torch \\
+\texttt{full-weight\ checkpoints\ run\ on\ backend=torch} & full-weight & torch на CUDA \\
+\end{longtable}
+
+MLX всегда сворачивает адаптер и игнорирует \texttt{attn} и \texttt{dtype}: бэкбон идёт как сохранён, bf16. Это не баг, а ограничение реализации, записанное в \texttt{LoadOptions.backend}. Если вы сравниваете MLX и torch на Mac, помните, что это разные численные пути; паритет проверяется \texttt{tests/test\_mlx.py} (Apple Silicon only, \textasciitilde2 мин).
+
+\section{fla, triton и fused-ядра}
+
+\texttt{kev/fused\_qwen35.py} требует \texttt{flash-linear-attention==0.5.2} и \texttt{triton\textgreater{}=3.7.1}. Версия проверяется явно:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+RuntimeError: kev\PYGZsq{}s fused kernels need flash\PYGZhy{}linear\PYGZhy{}attention==0.5.2, found 0.5.1;
+install that version or load with LoadOptions(fused=False) (KEV\PYGZus{}FUSED=0 for kev.serve)
+\end{Verbatim}
+\end{kevcodebox}
+
+Три пути: поставить точную версию, выключить fused (\texttt{KEV\_FUSED=0}) или не использовать CUDA. Fused-ядра покрывают dense Qwen3.5 MLP, но не mixture-of-experts слои; для MoE-базы они поднимут \texttt{NotImplementedError}, и это ожидаемо.
+
+Fused-путь --- только для serving. Обратного прохода нет, проекции заменяются на месте, merged LoRA уже внутри. Пасс, продолжающий закэшированное DeltaNet-состояние, не продвигает его; это часть контракта, а не ошибка.
+
+\section{CUDA graphs}
+
+CUDA graphs ускоряют serving, но у них есть границы. \texttt{GRAPH\_STATE=1024} --- самый длинный state-bucket, который графят; более длинный state идёт eager, потому что padding и явная маска делали граф медленнее (L40S, Kev-4B: 223 против 208 мс). \texttt{GRAPH\_TOKENS=32768}, \texttt{GRAPH\_ROWS=32}, \texttt{GRAPH\_STATES=16}. Если запрос выходит за эти пределы, он обслуживается eager-путём, а не падает.
+
+Если capture упал, сервер оставляет bucket eager и продолжает. Это видно в логах; лечение --- \texttt{KEV\_CUDA\_GRAPHS=0}, если вы не хотите разбираться. Capture стоит около 0.4 с на H100 для Kev-4B, поэтому первый пасс нового bucket'а идёт eager, а граф захватывается позже, когда нет ожидающих запросов.
+
+\begin{kevcallout}{Практика}{practice}
+Не включайте graphs и fused одновременно «на всякий случай» в своём коде, если вы воспроизводите отчёт. Это два независимых источника bf16-расхождения. Для отчёта --- \texttt{LoadOptions()}; для продакшена --- серверные умолчания. Смешивать можно только если вы измеряете именно смешанный путь.
+\end{kevcallout}
+
+\section{Hub, приватные зеркала и партиции}
+
+Партиции больших suite'ов не лежат в git. \texttt{load\_split} скачивает их из Hub-зеркала и проверяет \texttt{sha256}. Отсюда три типовые ошибки.
+
+\textbf{\texttt{PermissionError:\ ...\ is\ only\ in\ \textless{}repo\textgreater{},\ which\ is\ missing\ or\ private}} --- у вашего аккаунта нет доступа к приватному зеркалу. Проверьте \texttt{hf\ auth\ whoami} и войдите аккаунтом с доступом (\texttt{hf\ auth\ login} или \texttt{HF\_TOKEN}). Это же сообщение бывает, когда репозиторий просто не существует: Hub отвечает «not found» и на приватный репозиторий без прав.
+
+\textbf{\texttt{suite\ checksum\ mismatch}} --- файл изменился после заморозки. Причины: ручное редактирование, распаковка с CRLF, неполная загрузка. Лечение --- удалить файл и дать \texttt{load\_split} скачать заново; не «поправить» JSONL. \texttt{.gitattributes} фиксирует LF для \texttt{*.json}/\texttt{*.jsonl} именно поэтому.
+
+\textbf{\texttt{FileNotFoundError:\ ...\ is\ missing\ and\ is\ not\ under\ an\ evals/\ tree}} --- вы указали \texttt{-\/-suite} на каталог вне \texttt{evals/}, и скачивать некуда. Либо положите suite внутрь \texttt{evals/}, либо скачайте партиции вручную.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+hf\PYG{+w}{ }auth\PYG{+w}{ }whoami
+sha256sum\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7/development.jsonl
+\PYG{c+c1}{\PYGZsh{} сравните с manifest.json \PYGZhy{}\PYGZgt{} files \PYGZhy{}\PYGZgt{} development.jsonl \PYGZhy{}\PYGZgt{} sha256}
+
+\PYG{c+c1}{\PYGZsh{} принудительно перекачать партицию}
+rm\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7/development.jsonl
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/recheck
+\end{Verbatim}
+\end{kevcodebox}
+
+Приватные suite'ы (\texttt{sft-v1}, \texttt{documents-v2}, \texttt{breadth-v1}) публикуют только манифест. \texttt{tests/test\_conventions.py} падает, если такой suite тащит партицию в git. Если вы видите партицию в репозитории --- это ошибка, а не удобство.
+
+\section{Медленный сервер}
+
+Первое, что нужно разделить: cold start, model time и сеть. Cold start контейнера --- около 35 секунд после простоя; это не latency модели. Model time возвращается в поле \texttt{latency\_ms}; сетевое время идёт сверху (\textasciitilde65 мс на round trip через Modal web endpoint в том же регионе).
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Наблюдение
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что проверить
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Объяснение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Первый запрос десятки секунд & логи контейнера & скачивание весов, инициализация, capture графов \\
+Каждый новый state медленный, повторный быстрый & \texttt{KEV\_PREFIX\_CACHE} & prefix cache работает \\
+Повторный state тоже медленный на гибридной базе & \texttt{KEV\_PREFIX\_MIN\_TOKENS} & промах пересчитывает state на каждый вопрос \\
+Все запросы медленные на Mac & \texttt{/v1/models} backend & torch вместо MLX \\
+Высокая latency под нагрузкой & batch, \texttt{rows\_per\_pass} & большой state × много вопросов \\
+Один вопрос быстрый, десять --- нет & \texttt{SERVE\_MAX\_PACKED} & запрос ушёл в row form \\
+\end{longtable}
+
+На гибридных базах промах prefix-кэша стоит дорого: состояние пересчитывается для каждого вопроса. Поэтому \texttt{prefix\_min\_tokens} для них равен нулю --- кэшировать выгодно всегда. На attention-only torch-моделях порог 384, потому что короткая ветка без состояния не быстрее одного packed-прохода.
+
+\section{Калибровка: числа не сходятся}
+
+Если ECE или Brier хуже, чем в модель-карте, почти всегда одна из трёх причин: другая температура, другие данные, другой численный путь.
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Температура.} \texttt{PointerHead} применяет \texttt{head.pt{[}"temperature"{]}} только в eval-режиме. \texttt{KEV\_TEMPERATURE=1.0} даёт сырые логиты; \texttt{KEV\_TEMPERATURE} с другим числом переопределяет чекпоинт. Сверьте \texttt{/v1/models} и \texttt{head.pt}.
+\item
+  \textbf{Данные.} Калибровка на development не переносится на другой домен. Laya в главе 2 --- крайний пример: ECE 0.060 in-task и 0.207 на незнакомых семействах. Ваш workload может быть ближе ко второму.
+\item
+  \textbf{Путь.} bf16 даёт max \textbar Δp\textbar{} около 0.03 на GPU. Это меняет ECE на десятые доли, но не на порядок.
+\end{enumerate}
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} что несёт чекпоинт}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}\PYG{+w}{ }\PYG{l+s}{\PYGZlt{}\PYGZlt{}\PYGZsq{}PY\PYGZsq{}}
+\PYG{l+s}{import torch}
+\PYG{l+s}{d = torch.load(\PYGZdq{}runs/kev\PYGZhy{}4b/head.pt\PYGZdq{}, map\PYGZus{}location=\PYGZdq{}cpu\PYGZdq{})}
+\PYG{l+s}{print(d[\PYGZdq{}temperature\PYGZdq{}])}
+\PYG{l+s}{print(d.get(\PYGZdq{}temperature\PYGZus{}fit\PYGZdq{}, \PYGZob{}\PYGZcb{}).get(\PYGZdq{}method\PYGZdq{}))}
+\PYG{l+s}{print(d.get(\PYGZdq{}temperature\PYGZus{}fit\PYGZdq{}, \PYGZob{}\PYGZcb{}).get(\PYGZdq{}cross\PYGZus{}validation\PYGZdq{}, \PYGZob{}\PYGZcb{}).get(\PYGZdq{}ece\PYGZdq{}))}
+\PYG{l+s}{PY}
+
+\PYG{c+c1}{\PYGZsh{} отчёт о том, что даст одна T на ваших строках}
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.calibrate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}rows\PYG{+w}{ }runs/mine/development/rows.json
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{kev.calibrate} не меняет чекпоинт; он показывает raw / shipped / workload in-sample / group-disjoint OOF и парный бутстрэп против shipped. Если группа-disjoint OOF заметно хуже in-sample, ваша температура переобучена на группы, и на новых документах она не поможет.
+
+\section{NaN loss и странное обучение}
+
+\texttt{kev.train} проверяет \texttt{math.isfinite(loss)} и падает с \texttt{non-finite\ training\ loss}. Причины по частоте:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Признак
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Лечение
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Слишком большой LR & loss растёт, потом NaN & уменьшить \texttt{-\/-lr}, особенно для delta (\texttt{2e-5}) \\
+bf16 + нестабильные слои & NaN в начале & fp32 для отладки, меньший LR \\
+Битые данные & NaN на конкретном record & найти по \texttt{training\_metrics.json}, убрать \\
+Пустой батч & \texttt{empty\ training\ set} & проверить \texttt{-\/-data}/\texttt{-\/-suite} \\
+Слишком длинный record & \texttt{exceeds\ N\ packed\ tokens} & \texttt{-\/-max\_state}, короче state \\
+\end{longtable}
+
+Для delta-обучения LR должен быть меньше, чем для обучения с нуля: released recipe использует \texttt{5e-5} для 4B/9B и \texttt{2e-5} для delta. Если вы стартуете с \texttt{-\/-init\_from} и LR \texttt{2e-4}, вы быстро разрушите то, что пришло из родителя.
+
+Отдельно: \texttt{-\/-row\_budget} несовместим с \texttt{-\/-anchor\_w}, а \texttt{-\/-perm\_kl} несовместим с torchrun. \texttt{kev.train} проверяет это до первого шага. Это не баги, а защиты: разбитая запись иначе взвесит якорные вопросы неправильно, а FSDP2-ранги сделают разное число backward-проходов.
+
+\section{Resume и full-weight}
+
+Resume-точки есть только у full-weight (\texttt{-\/-full\_ft\ 1}). Флаги \texttt{-\/-save\_every\_steps}, \texttt{-\/-save\_every\_minutes}, \texttt{-\/-resume}, \texttt{-\/-stop\_after} с LoRA дадут \texttt{resume\ points\ are\ for\ full-weight\ runs}.
+
+\texttt{-\/-resume\ 1} продолжает бит в бит, но требует \textbf{тех же аргументов и того же world size}. \texttt{RESUME\_KNOBS} --- единственные поля, которые можно менять: \texttt{resume}, \texttt{save\_every\_steps}, \texttt{save\_every\_minutes}, \texttt{stop\_after}. Всё остальное сверяется с \texttt{resume\_args} в точке. Если вы поменяли \texttt{-\/-lr}, \texttt{-\/-batch} или число GPU, начните новый прогон, а не «продолжайте».
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Ошибка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что делать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{resume\ needs\ a\ finished\ checkpoint} & у trial нет checkpoint & дождаться или перезапустить \\
+\texttt{suite\ or\ evaluator\ code\ differs} & изменился код оценки & тот же commit или новый trial \\
+resume не находит точку & \texttt{-\/-out} другой & тот же каталог \\
+FSDP2 «state on GPUs» & смена world size & тот же \texttt{torchrun\ -\/-nproc\_per\_node} \\
+\end{longtable}
+
+Для study на Modal \texttt{kev.experiment} пишет resume каждые \texttt{RESUME\_MINUTES} (60) и коммитит volume после каждой точки. Неудачная попытка пишет \texttt{failed.json} и \textbf{не} ретраится автоматически; \texttt{kev.rounds.poll\_modal} сообщает о ней. Это защита от бесконечных платных ретраев.
+
+\section{Токенизатор, контекст и делимитеры}
+
+Токенизатор всегда берётся из базы, а не из чекпоинта. Если \texttt{-\/-base} и \texttt{-\/-init\_from} расходятся по базе, \texttt{warm\_start} упадёт с несовпадением тензоров или конфигурации. Проверьте \texttt{head.pt{[}"base"{]}} и \texttt{base\_revision}.
+
+Три частые ошибки:
+
+\begin{itemize}
+\tightlist
+\item
+  \textbf{Добавили special token} --- эмбеддинги изменили размер, и старый адаптер перестал соответствовать. Kev намеренно переиспользует существующие Qwen-токены (\texttt{\textless{}\textbar{}fim\_prefix\textbar{}\textgreater{}} и др.), чтобы этого не делать.
+\item
+  \textbf{Пользовательский текст содержит \texttt{\textless{}\textbar{}name\textbar{}\textgreater{}}} --- \texttt{model.user\_tokens()} переписывает его в \texttt{\textless{}¦name¦\textgreater{}}, чтобы нельзя было подделать делимитер опции или ветки. Если вы рендерите текст сами, не обходите эту функцию.
+\item
+  \textbf{Контекст превышен} --- \texttt{ContextOverflow} с сообщением \texttt{state\ exceeds\ N\ tokens} или \texttt{branch\ too\ long}. В benchmark это попадает в \texttt{rejected.json} и \texttt{coverage.rejected\_records}; в обучении это ошибка. Не путайте \texttt{MAX\_STATE=384} (обучение) с \texttt{SERVE\_MAX\_STATE=8192} (serving).
+\end{itemize}
+
+\section{Ollama и GGUF}
+
+Если Ollama-модель не влезает, сравнивайте не размер файла, а резидентную память. Kev-9B в NVFP4 занимает 11.16 ГиБ при файле 6.7 ГБ; 27B --- 25.56 ГиБ при 19 ГБ. На машине 12 ГБ RAM 9B и 27B не поедут, сколько бы вы ни меняли \texttt{num\_ctx}.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+ollama\PYG{+w}{ }list
+ollama\PYG{+w}{ }ps\PYG{+w}{          }\PYG{c+c1}{\PYGZsh{} что реально загружено и сколько памяти}
+ollama\PYG{+w}{ }show\PYG{+w}{ }kev\PYG{+w}{    }\PYG{c+c1}{\PYGZsh{} num\PYGZus{}ctx, capabilities}
+\end{Verbatim}
+\end{kevcodebox}
+
+Если \texttt{ollama\ show} не показывает \texttt{audio} у \texttt{d1-omni}, это версия пакета, а не карточка вендора. \texttt{capabilities} --- то, что умеет установленная сборка. Если модель не скачалась, проверьте сеть и повторите \texttt{ollama\ pull}; \texttt{ollama\ list} покажет, появился ли тег.
+
+GGUF-экспорт для Kev в репозитории отсутствует: pointer head, раздельные состояния границ и блочно-каузальная маска не входят в стандартный граф LLM. Опубликованный тег \texttt{kev} в Ollama --- готовый артефакт, а не результат конвертации вашего delta. Не тратьте день на \texttt{convert\_hf\_to\_gguf.py}, ожидая, что голова появится сама.
+
+\section{Тесты как диагностика}
+
+Когда неясно, что сломано, запустите ближайший тест. Они документируют предусловия в docstring.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{c+c1}{\PYGZsh{} без весов и сервера (то, что гоняет CI)}
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }pytest\PYG{+w}{ }tests/test\PYGZus{}unit.py\PYG{+w}{ }tests/test\PYGZus{}research.py\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }tests/test\PYGZus{}generators.py\PYG{+w}{ }tests/test\PYGZus{}conventions.py\PYG{+w}{ }tests/test\PYGZus{}documents\PYGZus{}tools.py\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }tests/test\PYGZus{}hard\PYGZus{}v1.py\PYG{+w}{ }tests/test\PYGZus{}devtools\PYGZus{}v1.py\PYG{+w}{ }tests/test\PYGZus{}breadth\PYGZus{}v1.py\PYG{+w}{ }tests/test\PYGZus{}rounds.py\PYG{+w}{ }\PYGZhy{}q
+
+\PYG{c+c1}{\PYGZsh{} нужен запущенный сервер на 8009}
+\PYG{n+nv}{KEV\PYGZus{}BASE\PYGZus{}URL}\PYG{o}{=}http://127.0.0.1:8009\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }pytest\PYG{+w}{ }tests/test\PYGZus{}api.py\PYG{+w}{ }\PYGZhy{}q
+
+\PYG{c+c1}{\PYGZsh{} weight\PYGZhy{}backed, локально (нужен runs/smoke\PYGZhy{}hl/00\PYGZhy{}trial\PYGZhy{}0/checkpoint)}
+uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }pytest\PYG{+w}{ }tests/test\PYGZus{}model.py\PYG{+w}{ }\PYGZhy{}q
+
+\PYG{c+c1}{\PYGZsh{} раунды 5\PYGZhy{}18: строки на архивном теге}
+\PYG{n+nv}{KEV\PYGZus{}ROUNDS\PYGZus{}ROOT}\PYG{o}{=}/path/to/kev\PYG{+w}{ }uv\PYG{+w}{ }run\PYG{+w}{ }\PYGZhy{}\PYGZhy{}extra\PYG{+w}{ }serve\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }pytest\PYG{+w}{ }tests/test\PYGZus{}rounds.py\PYG{+w}{ }\PYGZhy{}q
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{tests/test\_rounds.py} без \texttt{KEV\_ROUNDS\_ROOT} прогоняет только то, что есть на main: read-out раунда 5 и locked verdict раунда 15. Остальное пропускается, а не падает. Если вы ждёте «тест не прошёл», а видите skip, это не регрессия --- это отсутствие архивных строк.
+
+\section{Установка, порт и Ollama}
+
+Четыре команды отвечают на большинство вопросов «почему ничего не работает» до чтения логов.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}V\PYG{+w}{                       }\PYG{c+c1}{\PYGZsh{} правильный ли Python (3.12/3.13)}
+python\PYG{+w}{ }\PYGZhy{}c\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}import torch; print(torch.cuda.is\PYGZus{}available(), torch.version.cuda)\PYGZdq{}}
+ss\PYG{+w}{ }\PYGZhy{}ltnp\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }grep\PYG{+w}{ }\PYG{l+m}{8009}\PYG{+w}{                   }\PYG{c+c1}{\PYGZsh{} кто занял порт}
+ollama\PYG{+w}{ }list\PYG{+w}{ }\PYG{o}{\PYGZam{}\PYGZam{}}\PYG{+w}{ }curl\PYG{+w}{ }\PYGZhy{}s\PYG{+w}{ }http://127.0.0.1:11434/api/tags\PYG{+w}{ }\PYG{p}{|}\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }json.tool
+\end{Verbatim}
+\end{kevcodebox}
+
+Если \texttt{torch.cuda.is\_available()} возвращает \texttt{False}, дело не в Kev: проверьте драйвер, CPU-only wheel и проброс GPU в контейнер. Если порт занят, поднимите сервер на \texttt{-\/-port\ 8010}. Если Ollama не отвечает, запустите сервис и проверьте \texttt{ollama\ -\/-version}; для systemd-установки логи лежат в \texttt{journalctl\ -u\ ollama}.
+
+\section*{Что запомнить}
+
+Начинайте с таблицы 43.1: симптом → причина → проверка → лечение. OOM при загрузке --- это dtype и merge; OOM при шаге --- batch, state и checkpointing. \texttt{-\/-dtype\ bf16} требует CUDA, \texttt{-\/-weights\_dtype\ bf16} --- это про веса, а full-weight всегда bf16. MLX отказывается от attention-only, full-weight и \texttt{option\_isolation}; fused требует fla 0.5.2. CUDA graphs деградируют в eager, а не падают. Приватные партиции требуют \texttt{hf\ auth\ login}, а checksum mismatch лечится перекачкой, не редактированием. Калибровка зависит от температуры, данных и численного пути. Resume --- только full-weight, с теми же аргументами и world size. И не конвертируйте Kev в GGUF: голова и маска вне стандартного графа.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Воспроизведите OOM: загрузите \texttt{kev-9b} с \texttt{KEV\_DTYPE=fp32} на GPU, где он не влезает. Затем повторите с bf16. Запишите peak memory в обоих случаях.
+\item
+  Получите \texttt{suite\ checksum\ mismatch}: измените один символ в копии \texttt{development.jsonl} внутри \texttt{evals/}. Объясните, почему \texttt{load\_split} не пытается «починить» файл, и восстановите его.
+\item
+  Запустите сервер с \texttt{KEV\_BACKEND=torch} и \texttt{auto} на Apple Silicon. Сравните latency на 5 вопросах и объясните разницу через \texttt{/v1/models}.
+\item
+  Поставьте \texttt{flash-linear-attention} версии, отличной от 0.5.2, и запустите fused-путь. Прочитайте ошибку и почините её двумя способами.
+\item
+  Сделайте \texttt{-\/-resume\ 1} с изменённым \texttt{-\/-lr}. Найдите, где \texttt{kev.train} сверяет аргументы, и объясните, почему смена LR запрещена.
+\item
+  Возьмите \texttt{rejected.json} из любого benchmark на длинном suite. Для каждой записи скажите, какой лимит нарушен --- state, branch или packed.
+\item
+  Сравните \texttt{head.pt{[}"temperature"{]}} с \texttt{KEV\_TEMPERATURE=1.0} на одних и тех же строках. Насколько меняется ECE? Изменился ли argmax?
+\item
+  Запустите \texttt{ollama\ ps} под нагрузкой на двух моделях. Сопоставьте резидентную память с размером файла и объясните разницу.
+\end{enumerate}

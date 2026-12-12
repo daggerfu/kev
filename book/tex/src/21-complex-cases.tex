@@ -1,0 +1,423 @@
+Простые кейсы укладываются в один короткий state и три варианта. Сложные начинаются там, где не помещается документ, вариантов больше двухсот, языков несколько, а решение зависит от нескольких источников. Архитектура при этом не меняется: всё тот же \texttt{state\ +\ questions\ →\ answers}. Меняется инженерия вокруг: как уложить вход в лимит, как разложить решение на вопросы и как не потерять смысл при агрегации.
+
+Эта глава --- про дизайн, а не про API. Для каждого класса задач здесь есть таблица «что ломается → как проектировать → чем мерить».
+
+\section{Что делает кейс сложным}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Фактор
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что ломается
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Первый ход
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+State длиннее 8 192 токенов & \texttt{encode} не помещает запись & retrieval, сжатие, шардирование \\
+Больше 255 вариантов & \texttt{MAX\_OPTIONS} & иерархия или двухступенчатый выбор \\
+Несколько документов & контекст и стоимость & вопросы по каждому + агрегация \\
+Несколько языков & токены и распределение & перевод/OCR, отдельный eval \\
+Картинки или аудио & у модели нет входа & OCR/ASR до текста \\
+Побочные эффекты & ошибка стоит денег & policy-слой, dry-run \\
+Противоречивые источники & нет единства ответа & явный вопрос о конфликте \\
+\end{longtable}
+
+Сложность почти всегда не в модели, а в постановке. Если вы можете свести задачу к короткому state и закрытому списку, сделайте это до того, как добавлять шардирование и иерархии.
+
+\section{Длинные политики}
+
+Политика на 40 страниц не помещается в state. Есть четыре стратегии, и они комбинируются.
+
+\textbf{Retrieval.} Найдите 3--5 абзацев, релевантных вопросу, и положите их в state. Это дешевле и точнее, чем весь документ. Качество зависит от полноты поиска: если нужный абзац не найден, модель ответит уверенно и неверно.
+
+\textbf{Иерархия.} Сначала вопрос верхнего уровня («какой раздел политики применим»), затем вопрос внутри раздела. Два коротких запроса вместо одного длинного. Цена --- два прохода и возможная ошибка на первом шаге.
+
+\textbf{Сжатие.} Извлеките из политики структурированные правила: сроки, суммы, исключения. Положите их в state как поля. Это ручная работа, но она делает поведение предсказуемым.
+
+\textbf{Шардирование.} Разбейте документ на части, задайте вопрос по каждой, агрегируйте. Работает для «есть ли упоминание», плохо работает для «какой из противоречащих пунктов главнее».
+
+Дизайн-правило: relevance важнее объёма. Один абзац с ответом лучше, чем 8 000 токенов вокруг. Проверяйте это на своём наборе: сравните «весь документ» и «top-3 фрагмента» на 50 вопросах.
+
+\section{Tool routing}
+
+Роутинг инструментов --- это Choice с закрытым списком действий. Отличие от обычной классификации в том, что ошибка вызывает действие.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}request\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}...\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}available\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}search\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}sql\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}refund\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}email\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}tool\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which tool should run next?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{             }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}search\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Search documents\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}sql\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Query billing\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{                          }\PYG{n+nt}{\PYGZdq{}refund\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Issue refund\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}email\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Message customer\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{                          }\PYG{n+nt}{\PYGZdq{}none\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}No tool applies\PYGZdq{}}\PYG{p}{\PYGZcb{}\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Проектные решения:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{\texttt{none} обязателен.} Без него модель выберет ближайший инструмент.
+\item
+  \textbf{Разделяйте чтение и запись.} \texttt{search} и \texttt{sql} безопасны; \texttt{refund} и \texttt{email} имеют побочные эффекты.
+\item
+  \textbf{Policy-слой.} Даже при \texttt{confidence\ =\ 0.99} проверяйте право, лимит и идемпотентность.
+\item
+  \textbf{Dry-run.} Для опасных инструментов сначала спросите «какие аргументы», покажите человеку, потом выполняйте.
+\item
+  \textbf{Логируйте аргументы.} Ответ модели --- метка, а не приказ; решение выполнить действие принимает код.
+\end{enumerate}
+
+\begin{kevcallout}{Ловушка}{trap}
+Не позволяйте модели формировать аргументы инструмента свободным текстом. Если аргументы нужны, сделайте отдельный вопрос с Choice по известным значениям или извлеките их регуляркой и проверьте схемой. Свободный текст в аргументах --- это генерация, а не decision.
+\end{kevcallout}
+
+\section{Code review}
+
+Diff --- это state, а вопросы --- типичные риски: «есть ли ошибка в обработке ошибок», «меняет ли патч публичный API», «нужен ли тест». Модель хорошо работает как фильтр первой линии, но не как ревьюер, который понимает замысел.
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}diff\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}...\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}language\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}python\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}tests\PYGZus{}changed\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{false}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}risk\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How risky is this change?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{             }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}trivial\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}low\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}medium\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}high\PYGZdq{}}\PYG{p}{]\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}needs\PYGZus{}test\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Does this change need a new test?\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}api\PYGZus{}change\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Does this change a public interface?\PYGZdq{}}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Ограничения: модель не запускает тесты, не знает историю репозитория и не видит CI. Она может пропустить ошибку, которая видна только при исполнении. Поэтому её ответ --- приоритет для человека, а не приговор.
+
+Evaluation: доля пропущенных дефектов на размеченном наборе, precision по «high risk», стоимость ложных срабатываний. Не используйте accuracy: классы несбалансированы.
+
+\section{Multi-question дашборды}
+
+Один state, много вопросов --- дешёвый способ получить панель решений. Но есть три ограничения.
+
+\textbf{Бюджет.} Каждый вопрос добавляет ветку; сумма веток ограничена \texttt{max\_packed}. На 20 вопросах с длинными вариантами запись может не поместиться.
+
+\textbf{Согласованность.} Вопросы изолированы, поэтому ответы могут противоречить друг другу. Если это критично, добавьте вопрос-валидатор («есть ли противоречие между командой и приоритетом») или проверку в коде.
+
+\textbf{Калибровка.} Порог для каждого вопроса свой. Один \texttt{confidence\ \textgreater{}=\ 0.8} на все вопросы почти наверняка неверен: у вопроса с двумя вариантами и вопроса с семью уровнями разные распределения.
+
+Практика: 5--8 вопросов на state --- комфортно; больше --- измеряйте латентность и качество. Если вопросов десятки, сгруппируйте по смыслу и сделайте несколько запросов с одним state: prefix cache сделает повторный state дешёвым.
+
+\section{Пакеты документов}
+
+Задача: по пакету из 10 документов решить, есть ли в них основание для возврата. Варианты дизайна:
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Дизайн
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Плюс
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Минус
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Все документы в state & склеить и задать вопрос & видит всё & не помещается, дорого \\
+По вопросу на документ & 10 запросов + агрегация & параллельно, дешево & теряет связи между документами \\
+Retrieval + один вопрос & top-k фрагментов & короткий state & полнота поиска решает всё \\
+Иерархия & сначала документ, потом пакет & масштабируется & два уровня ошибок \\
+\end{longtable}
+
+Для «есть ли основание» часто достаточно второго: модель отвечает по каждому документу, а агрегация --- правило «хотя бы один». Для «не противоречат ли документы» нужен один state с фрагментами, иначе противоречие не видно.
+
+При агрегации сохраняйте источник: какой документ дал ответ, с какой вероятностью. Без этого нельзя разобрать ошибку.
+
+\section{Несколько языков}
+
+Kev обучен на английских публичных источниках и синтетических policy-задачах. Другие языки --- out of domain, даже если базовая Qwen многоязычна. Это видно по transfer-числам: разрыв между in-distribution и OOD больше, чем хотелось бы.
+
+Практика:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Считайте токены.} Русский или китайский текст может занимать в 1.5--2 раза больше токенов, чем английский. Лимит 384 на трейне и 8 192 на сервере --- это лимиты токенов, а не слов.
+\item
+  \textbf{Проверьте калибровку.} Температура, подобранная на английском, не обязана переноситься.
+\item
+  \textbf{Соберите свой eval.} 100--300 записей на языке достаточно, чтобы увидеть разрыв.
+\item
+  \textbf{Дообучайте на своём языке.} Delta-обучение с \texttt{-\/-init\_from} обычно даёт больше, чем перевод на английский.
+\item
+  \textbf{Не переводите метки.} Если критерии на английском, а state на русском, модель видит смесь; лучше держать одну language policy.
+\end{enumerate}
+
+Перевод state на английский --- рабочий приём, но он добавляет слой ошибок и задержку. Измеряйте оба варианта.
+
+\section{Изображения и аудио}
+
+У Kev текстовый вход. Картинки и звук надо превратить в текст до модели: OCR для сканов, ASR для звонков, описание для фотографий. Это не «модальность внутри модели», а отдельный слой.
+
+Схема:
+
+\begin{kevcodebox}{Text}
+\begin{Verbatim}[commandchars=\\\{\}]
+image/audio \PYGZhy{}\PYGZgt{} OCR/ASR \PYGZhy{}\PYGZgt{} text (+ confidence) \PYGZhy{}\PYGZgt{} state \PYGZhy{}\PYGZgt{} decision model
+\end{Verbatim}
+\end{kevcodebox}
+
+Что теряется: тон, интонация, визуальный контекст, качество распознавания. Если OCR ошибся в сумме, модель выберет неверный вариант уверенно. Поэтому в state полезно класть не только текст, но и метаданные: \texttt{ocr\_confidence}, \texttt{source}, \texttt{page}.
+
+Для аудио звонков добавьте спикера и таймкоды, если решение зависит от того, кто что сказал. Без этого диалог превращается в мешок слов.
+
+\section{Стриминга нет}
+
+У decision-модели нет генерации токенов, поэтому нет и стриминга. Клиент не может «начать читать ответ» раньше, чем закончится forward. Это меняет UX: для длинного state задержка ощущается как пауза, а не как печать.
+
+Что делать:
+
+\begin{itemize}
+\tightlist
+\item
+  показывать прогресс на уровне запроса, а не токенов;
+\item
+  разбивать длинный документ на части и стримить решения по частям;
+\item
+  использовать \texttt{request\_id} и \texttt{server-timing} для диагностики;
+\item
+  не обещать «печатает в реальном времени».
+\end{itemize}
+
+Если продукту нужен именно потоковый текст, это задача генеративной модели, а не Kev.
+
+\section{Шардирование длинного state}
+
+Когда документ не помещается, его режут. Три способа:
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Способ & Как & Когда работает \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+По разделам & резать по заголовкам & структурированные политики \\
+По окну & фиксированные окна с перекрытием & сплошной текст \\
+По смыслу & кластеризовать абзацы & длинные логи \\
+По вопросам & отдельный запрос на вопрос & много независимых решений \\
+\end{longtable}
+
+Перекрытие важно: факт на границе окон иначе теряется. Но перекрытие увеличивает стоимость и может создать дубли. Для «есть ли упоминание» достаточно любого окна; для «какой пункт главнее» нужно собрать все окна в один state, что снова упирается в лимит.
+
+Агрегация шардов --- самое слабое место. «Хотя бы один» и «все» работают; «взвесить и выбрать» требует калиброванных вероятностей и осторожности. Если ответы шардов противоречат, это сигнал, а не шум: возможно, документ действительно неоднозначен.
+
+\section{Иерархия вариантов}
+
+255 вариантов --- предел Choice. Если меток больше, есть три пути.
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{Двухступенчатый выбор.} Сначала группа (10--20 вариантов), потом конкретный вариант внутри группы. Ошибка на первом шаге фатальна, поэтому первый вопрос должен быть лёгким.
+\item
+  \textbf{Retrieval + Choice.} Эмбеддинги достают 10--50 кандидатов, модель выбирает из них. Качество зависит от полноты поиска.
+\item
+  \textbf{Иерархия по смыслу.} Категория → подкатегория → объект. Больше запросов, но каждый проще.
+\end{enumerate}
+
+Не пытайтесь запихнуть 300 вариантов в один запрос: модель не увидит их все, а стоимость вырастет линейно. Если вариантов больше 255, вопрос уже не в модели, а в архитектуре поиска кандидатов.
+
+\section{Цена сложности}
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Решение & Что добавляет & Когда оправдано \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Retrieval & слой поиска и его eval & длинные документы \\
+Иерархия & второй проход и ошибку & много меток \\
+Шардирование & агрегацию и потерю связей & документ не помещается \\
+Multi-question & ветки и пороги & несколько решений на state \\
+Policy-слой & код и аудит & побочные эффекты \\
+Перевод & задержку и ошибку & нет данных на языке \\
+\end{longtable}
+
+Каждый слой надо защищать метрикой. Если после добавления retrieval accuracy не выросла, слой не нужен. Если иерархия улучшила первый шаг, но ухудшила итог, проблема в агрегации.
+
+\begin{kevcallout}{Практика}{practice}
+Нарисуйте свой пайплайн и подпишите над каждой стрелкой метрику, которая ловит ошибку на этом переходе. Если над стрелкой пусто, вы не узнаете, где сломалось.
+\end{kevcallout}
+
+\section{Сквозной пример: возврат по пакету документов}
+
+Разберём один кейс целиком, чтобы шардирование перестало быть абстракцией. Есть политика возврата на 40 страниц и заявка клиента. Нужно решить, есть ли основание для возврата, и показать, на каком пункте это основано.
+
+Первый шаг --- нарезка. Режем политику по заголовкам второго уровня, чтобы каждый шард был смысловым, а не механическим. Шард без заголовка бесполезен: модель не поймёт, к чему относится пункт.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{import}\PYG{+w}{ }\PYG{n+nn}{re}
+
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{shards}\PYG{p}{(}\PYG{n}{policy}\PYG{p}{:} \PYG{n+nb}{str}\PYG{p}{,} \PYG{n}{limit}\PYG{p}{:} \PYG{n+nb}{int} \PYG{o}{=} \PYG{l+m+mi}{3000}\PYG{p}{)} \PYG{o}{\PYGZhy{}}\PYG{o}{\PYGZgt{}} \PYG{n+nb}{list}\PYG{p}{[}\PYG{n+nb}{dict}\PYG{p}{]}\PYG{p}{:}
+    \PYG{n}{parts} \PYG{o}{=} \PYG{n}{re}\PYG{o}{.}\PYG{n}{split}\PYG{p}{(}\PYG{l+s+sa}{r}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{(?m)\PYGZca{}\PYGZsh{}\PYGZsh{}}\PYG{l+s+s2}{\PYGZbs{}}\PYG{l+s+s2}{s+}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{policy}\PYG{p}{)}
+    \PYG{n}{out}\PYG{p}{,} \PYG{n}{buf} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZdq{}}
+    \PYG{k}{for} \PYG{n}{part} \PYG{o+ow}{in} \PYG{n}{parts}\PYG{p}{:}
+        \PYG{k}{if} \PYG{n}{buf} \PYG{o+ow}{and} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{buf}\PYG{p}{)} \PYG{o}{+} \PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{part}\PYG{p}{)} \PYG{o}{\PYGZgt{}} \PYG{n}{limit}\PYG{p}{:}
+            \PYG{n}{out}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{p}\PYG{l+s+si}{\PYGZob{}}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{out}\PYG{p}{)}\PYG{+w}{ }\PYG{o}{+}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{text}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{buf}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+            \PYG{n}{buf} \PYG{o}{=} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{\PYGZdq{}}
+        \PYG{n}{buf} \PYG{o}{+}\PYG{o}{=} \PYG{n}{part}
+    \PYG{k}{if} \PYG{n}{buf}\PYG{p}{:}
+        \PYG{n}{out}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+sa}{f}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{p}\PYG{l+s+si}{\PYGZob{}}\PYG{n+nb}{len}\PYG{p}{(}\PYG{n}{out}\PYG{p}{)}\PYG{+w}{ }\PYG{o}{+}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{l+s+si}{\PYGZcb{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{text}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{buf}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+    \PYG{k}{return} \PYG{n}{out}
+\end{Verbatim}
+\end{kevcodebox}
+
+Второй шаг --- вопрос по каждому шарду. Не «положен ли возврат», а «устанавливает ли этот пункт право на возврат». Вопрос должен быть проверяемым по одному фрагменту, иначе шардирование бессмысленно.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k+kn}{from}\PYG{+w}{ }\PYG{n+nn}{typesafe\PYGZus{}sdk}\PYG{+w}{ }\PYG{k+kn}{import} \PYG{n}{Choice}\PYG{p}{,} \PYG{n}{TypeSafeClient}
+
+\PYG{k}{with} \PYG{n}{TypeSafeClient}\PYG{p}{(}\PYG{n}{api\PYGZus{}key}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{local}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{base\PYGZus{}url}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{http://127.0.0.1:8009}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{n}{model}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{kev\PYGZhy{}latest}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{)} \PYG{k}{as} \PYG{n}{client}\PYG{p}{:}
+    \PYG{n}{found} \PYG{o}{=} \PYG{p}{[}\PYG{p}{]}
+    \PYG{k}{for} \PYG{n}{shard} \PYG{o+ow}{in} \PYG{n}{shards}\PYG{p}{(}\PYG{n}{policy}\PYG{p}{)}\PYG{p}{:}
+        \PYG{n}{resp} \PYG{o}{=} \PYG{n}{client}\PYG{o}{.}\PYG{n}{system\PYGZus{}one}\PYG{p}{(}
+            \PYG{n}{state}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{clause}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{shard}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{text}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{claim}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{claim}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+            \PYG{n}{questions}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{applies}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{Choice}\PYG{p}{(}
+                \PYG{n}{instructions}\PYG{o}{=}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Does this clause establish a right to a refund for this claim?}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                \PYG{n}{criteria}\PYG{o}{=}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{yes}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Clause grants the refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                          \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{no}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Clause does not apply}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,}
+                          \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{unclear}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{Clause is ambiguous or refers elsewhere}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+            \PYG{p}{)}\PYG{p}{\PYGZcb{}}\PYG{p}{,}
+        \PYG{p}{)}
+        \PYG{n}{answer} \PYG{o}{=} \PYG{n}{resp}\PYG{o}{.}\PYG{n}{choices}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{applies}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+        \PYG{n}{found}\PYG{o}{.}\PYG{n}{append}\PYG{p}{(}\PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{shard}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{answer}\PYG{o}{.}\PYG{n}{choice}\PYG{p}{,}
+                      \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{confidence}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{answer}\PYG{o}{.}\PYG{n}{confidence}\PYG{p}{,}
+                      \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{probabilities}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{n}{answer}\PYG{o}{.}\PYG{n}{probabilities}\PYG{p}{\PYGZcb{}}\PYG{p}{)}
+\end{Verbatim}
+\end{kevcodebox}
+
+Третий шаг --- агрегация. Здесь легко ошибиться. Нельзя взять максимум \texttt{probabilities{[}"yes"{]}} по шардам и назвать это вероятностью возврата: шарды --- разные события, а не независимые голоса за одно. Правильная агрегация --- детерминированное правило над метками плюс список доказательств.
+
+\begin{kevcodebox}{Python}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{k}{def}\PYG{+w}{ }\PYG{n+nf}{aggregate}\PYG{p}{(}\PYG{n}{found}\PYG{p}{)}\PYG{p}{:}
+    \PYG{n}{yes} \PYG{o}{=} \PYG{p}{[}\PYG{n}{f} \PYG{k}{for} \PYG{n}{f} \PYG{o+ow}{in} \PYG{n}{found} \PYG{k}{if} \PYG{n}{f}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{yes}\PYG{l+s+s2}{\PYGZdq{}} \PYG{o+ow}{and} \PYG{n}{f}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{confidence}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{\PYGZgt{}}\PYG{o}{=} \PYG{l+m+mf}{0.6}\PYG{p}{]}
+    \PYG{n}{unclear} \PYG{o}{=} \PYG{p}{[}\PYG{n}{f} \PYG{k}{for} \PYG{n}{f} \PYG{o+ow}{in} \PYG{n}{found} \PYG{k}{if} \PYG{n}{f}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{choice}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{o}{==} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{unclear}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]}
+    \PYG{k}{if} \PYG{n}{yes}\PYG{p}{:}
+        \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decision}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{refund}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{evidence}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{n}{f}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{k}{for} \PYG{n}{f} \PYG{o+ow}{in} \PYG{n}{yes}\PYG{p}{]}\PYG{p}{\PYGZcb{}}
+    \PYG{k}{if} \PYG{n}{unclear}\PYG{p}{:}
+        \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decision}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{human}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{evidence}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{n}{f}\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{id}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{]} \PYG{k}{for} \PYG{n}{f} \PYG{o+ow}{in} \PYG{n}{unclear}\PYG{p}{]}\PYG{p}{\PYGZcb{}}
+    \PYG{k}{return} \PYG{p}{\PYGZob{}}\PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{decision}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{deny}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{,} \PYG{l+s+s2}{\PYGZdq{}}\PYG{l+s+s2}{evidence}\PYG{l+s+s2}{\PYGZdq{}}\PYG{p}{:} \PYG{p}{[}\PYG{p}{]}\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Такой пайплайн не даёт калиброванной вероятности. Он даёт решение и трассировку: какие пункты сработали. Для аудита это важнее числа: человек может открыть пункт \texttt{p7} и проверить, что модель прочитала его правильно.
+
+Оценка тоже меняется. Считать accuracy по всему пайплайну мало; нужно отдельно мерить полноту нарезки (попал ли нужный пункт в какой-то шард), точность вопроса на шарде и качество агрегации. Три метрики --- три места, где ломается.
+
+\section{Что ломается только в проде}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Симптом
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вероятная причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Как проверить
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Ответы уверенные, но неверные & state не содержит нужного факта & удалить факт и посмотреть, изменится ли ответ \\
+Ответы «плывут» между запросами & другой чекпоинт или температура & \texttt{/v1/models}, \texttt{head.pt} \\
+Латентность скачет в десять раз & длинный state или очередь & \texttt{server-timing}, \texttt{queued} \\
+Качество упало после релиза & изменилась форма state & diff рендера на десяти записях \\
+Много \texttt{none} & критерии не покрывают реальные случаи & матрица ошибок по классам \\
+Много ручных проверок & порог выставлен по среднему, а не по стоимости & coverage@error на своих данных \\
+Противоречивые ответы & изоляция вопросов & сравнить с \texttt{/separate} \\
+Пустые доказательства & агрегация теряет источник & логировать \texttt{id} шарда \\
+\end{longtable}
+
+Две последние строки --- специфика сложных кейсов. В простом запросе ответ и есть результат. В пайплайне результат --- это ответ плюс путь, которым он получен. Если путь не логируется, разбор инцидента начинается с воспроизведения запроса вручную, а заканчивается догадкой.
+
+Ещё одна производственная проблема --- дрейф входа. Модель не меняется, а тексты приходят другие: новый формат письма, другой язык, шаблон с подписью на две тысячи токенов. Accuracy на старом eval не замечает этого. Поэтому храните не только метрики, но и распределение длин, долю \texttt{none} и долю низкой уверенности по дням. Рост доли низкой уверенности --- ранний сигнал, что вход изменился.
+
+\section*{Что запомнить}
+
+\begin{itemize}
+\tightlist
+\item
+  Сложность почти всегда в постановке, а не в модели.
+\item
+  Длинный документ: retrieval или сжатие лучше, чем «запихнуть всё в 8k».
+\item
+  Routing требует \texttt{none}, policy-слоя и dry-run для опасных действий.
+\item
+  Code review --- фильтр, а не замена тестам и CI.
+\item
+  Multi-question дешевле по state, но дороже по веткам и согласованности.
+\item
+  Пакет документов: вопросы по каждому + агрегация, либо retrieval.
+\item
+  Другие языки --- OOD; считайте токены и калибруйте отдельно.
+\item
+  Картинки и аудио приходят текстом через OCR/ASR.
+\item
+  Стриминга нет; прогресс --- на уровне запроса.
+\item
+  Шардирование теряет связи; агрегация --- самое слабое место.
+\item
+  Больше 255 вариантов --- иерархия или retrieval.
+\end{itemize}
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Возьмите документ на 12 000 токенов и сравните три варианта: весь, top-3 фрагмента, шарды по 4 000. На 20 вопросах сравните accuracy и стоимость.
+\item
+  Соберите routing-задачу с четырьмя инструментами и \texttt{none}. Добавьте policy-слой и проверьте, сколько опасных вызовов он блокирует.
+\item
+  Сделайте code-review датасет из 30 диффов. Сравните \texttt{risk} с человеческой оценкой; где модель ошибается чаще --- в мелких или крупных патчах?
+\item
+  Соберите дашборд из восьми вопросов на одном state. Проверьте \texttt{fits} и латентность; какие вопросы можно убрать без потери решения?
+\item
+  Возьмите пакет из пяти документов и решите задачу двумя способами: по вопросу на документ и retrieval. Где противоречия видны, а где теряются?
+\item
+  Переведите 20 своих записей на второй язык и сравните accuracy и \texttt{usage.input\_tokens}. Насколько выросла стоимость?
+\item
+  Разбейте длинный документ на окна с перекрытием и без. Найдите факт на границе; какой вариант его сохраняет?
+\item
+  Придумайте задачу с 300 метками и опишите двухступенчатую схему. Какую метрику вы повесите на первый шаг?
+\end{enumerate}

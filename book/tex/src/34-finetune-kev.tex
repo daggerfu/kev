@@ -1,0 +1,421 @@
+У вас уже есть рабочий запрос к System One: state описывает тикет, вопросы задают маршрут, эскалацию и приоритет. На общих данных релизный Kev отвечает разумно, но в вашем домене свои категории, свои формулировки и своя цена ошибки. Один тикет про «двойное списание» у вас должен уходить в billing, а не в shipping; «angry» в вашей разметке означает не грубость, а конкретный риск churn. В этот момент промпт уже почти ничего не даёт: модель видит те же инструкции, но не видела ваши границы классов. Нужна не новая архитектура, а короткое дообучение на ваших решениях.
+
+В Kev такой путь называется delta fine-tuning. Мы не выбрасываем знания релизной модели и не обучаем базовый Qwen с нуля. Мы берём опубликованный чекпоинт, загружаем его LoRA и pointer head через \texttt{-\/-init\_from}, прогоняем одну-две эпохи по вашим записям с маленьким learning rate и отдельно подгоняем температуру на holdout-калибровке. Результат --- новый run-каталог, который можно оценить тем же \texttt{kev.benchmark}, сравнить с родителем и поднять через \texttt{kev.serve}.
+
+Глава показывает практический цикл целиком: от сырого журнала решений до измеримого gain. Все команды и флаги ниже соответствуют \texttt{AGENTS.md}, \texttt{kev.train}, скриптам из \texttt{skills/kev-finetune/scripts/} и тестам репозитория; если вы работаете из установленного пакета, уточняйте детали через \texttt{-\/-help}.
+
+\section{Что именно мы дообучаем}
+
+Delta-обучение в Kev затрагивает два объекта. Первый --- LoRA-адаптеры в текстовом backbone Qwen3.5/Qwen3.8. Второй --- \texttt{PointerHead}, маленькая голова, которая превращает скрытые состояния на границах вариантов в логиты. В релизных 0.8B/4B/9B это именно LoRA + head; full-weight режим описан в главе 35.
+
+Команда обучения выглядит привычно для репозитория:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }train.jsonl\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}init\PYGZus{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }2e\PYGZhy{}5\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/mine
+\end{Verbatim}
+\end{kevcodebox}
+
+Здесь важно не столько количество флагов, сколько их смысл. \texttt{-\/-data} подаёт ваш JSONL. \texttt{-\/-base} должен соответствовать базе чекпоинта, с которого вы стартуете; тренер проверяет совместимость базы, ревизии, ранга LoRA и размера головы до загрузки. \texttt{-\/-init\_from} принимает run-каталог или Hub id, опционально с ревизией (\texttt{jaredpalmer/kev-4b@qwen3}). \texttt{-\/-lr\ 2e-5} намеренно меньше, чем в рецепте обучения с нуля: мы хотим сдвинуть модель к вашему домену, а не забыть общую decision-способность.
+
+\begin{kevcallout}{Ловушка}{trap}
+Не стартуйте доменный fine-tune с базовой модели, если у вас уже есть подходящий релизный Kev. В README зафиксирован показательный провал: на 836 support-tool решениях дообучение с базы дало 0.33 на собственном evaluation-наборе Kev против 0.84 у релизной модели; тот же датасет с \texttt{-\/-init\_from} сохранил 0.83 там и дал 0.88 на новом домене. База знает язык, но не знает ваш формат decision-задачи так, как его знает Kev.
+\end{kevcallout}
+
+\section{Откуда берутся обучающие записи}
+
+У Kev нет отдельного «тренировочного формата». Тренер строит данные как TypeSafe-shaped запросы через \texttt{api.to\_record()} (\texttt{data.materialize}), поэтому текст, который модель видит при обучении, совпадает с тем, что она увидит в serving. Это инвариант из \texttt{AGENTS.md}: не нужно вручную рендерить промпты и гадать, совпадёт ли формат.
+
+Минимальная запись --- один JSON-объект на строку:
+
+\begin{kevcodebox}{JSON}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{p}{\PYGZob{}}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}state\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}subject\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Charged twice\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}body\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}I see two charges for order \PYGZsh{}4411. Please refund one.\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{  }\PYG{n+nt}{\PYGZdq{}questions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}team\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}choice\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Which team should handle this ticket?\PYGZdq{}}\PYG{p}{,}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}billing\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Payments and refunds\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}shipping\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Delivery problems\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}access\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Login and account access\PYGZdq{}}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{      }\PYG{n+nt}{\PYGZdq{}label\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}billing\PYGZdq{}}
+\PYG{+w}{    }\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}angry\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}noul\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}Is the customer angry?\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}label\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{k+kc}{false}\PYG{p}{\PYGZcb{},}
+\PYG{+w}{    }\PYG{n+nt}{\PYGZdq{}priority\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{\PYGZob{}}\PYG{n+nt}{\PYGZdq{}type\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}score\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}instructions\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}How urgent is this ticket?\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}criteria\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{p}{[}\PYG{l+s+s2}{\PYGZdq{}low\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}normal\PYGZdq{}}\PYG{p}{,}\PYG{+w}{ }\PYG{l+s+s2}{\PYGZdq{}high\PYGZdq{}}\PYG{p}{],}\PYG{+w}{ }\PYG{n+nt}{\PYGZdq{}label\PYGZdq{}}\PYG{p}{:}\PYG{+w}{ }\PYG{l+m+mi}{1}\PYG{p}{\PYGZcb{}}
+\PYG{+w}{  }\PYG{p}{\PYGZcb{}}
+\PYG{p}{\PYGZcb{}}
+\end{Verbatim}
+\end{kevcodebox}
+
+Правила меток простые и строгие:
+
+\begin{longtable}[]{@{}lll@{}}
+\toprule\noalign{}
+Тип вопроса & Что лежит в \texttt{label} & Пример \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{noul} & булево значение & \texttt{true}, \texttt{false} \\
+\texttt{choice} & имя выбранной опции, а не текст описания & \texttt{"billing"} \\
+\texttt{score} & индекс уровня, начиная с 0 & \texttt{0}, \texttt{1}, \texttt{2} \\
+\end{longtable}
+
+\texttt{state} может быть строкой, объектом или массивом. Для объектного state полезно положить короткий пример в \texttt{workload.json} (\texttt{state\_example}), чтобы генератор и конвертер понимали форму входа. Инструкции и имена опций должны быть ровно теми, которые вы планируете отправлять в production: fine-tune привязывает модель к этим строкам.
+
+\section{Четыре источника данных и как их собрать}
+
+На практике данные появляются одним из четырёх способов. Skill \texttt{kev-finetune} делает выбор явным и начинает с интервью: какое решение принимается, где оно живёт, какие данные уже есть, сколько ошибок можно tolerate.
+
+\subsection*{Извлечение существующего workload}
+
+Если код уже вызывает Jev/TypeSafe/System One, не переписывайте вопросы вручную. Скрипт ищет вызовы SDK, raw HTTP и похожие структуры:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+python3\PYG{+w}{ }scripts/extract\PYGZus{}workload.py\PYG{+w}{ }/path/to/repo\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }workload.json
+\end{Verbatim}
+\end{kevcodebox}
+
+Он собирает литералы вопросов, помечает источник как \texttt{\_source:\ file:line}, находит CSV/JSON/JSONL с признаками разметки. После этого ваша задача --- дочитать найденные места и убрать все \texttt{\_todo}. Это самый дешёвый способ получить production-shaped вопросы.
+
+\subsection*{Конвертация уже размеченных примеров}
+
+Когда метки уже лежат в таблице или логах, их нужно привести к JSONL Kev:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+python3\PYG{+w}{ }scripts/convert\PYGZus{}data.py\PYG{+w}{ }workload.json\PYG{+w}{ }tickets.csv\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}state\PYG{+w}{ }body\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}label\PYG{+w}{ }\PYG{n+nv}{team}\PYG{o}{=}dept\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }data/tickets.real.jsonl
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{convert\_data.py} берёт вопросы из \texttt{workload.json}, а значения колонок маппит в \texttt{label}. Для score-вопросов полезен \texttt{-\/-score-offset\ 1}, если в исходнике рейтинги идут как 1..N. Для choice-вопросов можно передать \texttt{-\/-map}, когда исходные категории называются иначе. Скрипт стандартной библиотеки; если ваш случай нестандартный, проще прочитать и поправить его, чем обходить ограничение снаружи.
+
+\subsection*{Синтетическая генерация}
+
+Когда реальных меток мало, skill предлагает сгенерировать записи любой OpenAI-compatible моделью. Сначала считают объём:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+python3\PYG{+w}{ }scripts/plan\PYGZus{}size.py\PYG{+w}{ }workload.json\PYG{+w}{ }\PYGZhy{}\PYGZhy{}baseline\PYGZhy{}acc\PYG{+w}{ }\PYG{l+m}{0}.75\PYG{+w}{ }\PYGZhy{}\PYGZhy{}min\PYGZhy{}gain\PYG{+w}{ }\PYG{l+m}{0}.05
+python3\PYG{+w}{ }scripts/plan\PYGZus{}size.py\PYG{+w}{ }\PYGZhy{}\PYGZhy{}from\PYGZhy{}result\PYG{+w}{ }runs/x\PYGZhy{}v1/result.json
+\end{Verbatim}
+\end{kevcodebox}
+
+Первый режим переводит желаемый прирост accuracy в число записей. Второй читает уже полученный \texttt{result.json} и говорит, сколько данных нужно, чтобы текущий эффект стал статистически убедительным. Это защита от типичной ошибки: 300 записей часто дают шум, а не измеримый gain.
+
+Генерация запускается так:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+\PYG{n+nb}{export}\PYG{+w}{ }\PYG{n+nv}{KEV\PYGZus{}GEN\PYGZus{}API\PYGZus{}KEY}\PYG{o}{=}...
+python3\PYG{+w}{ }scripts/generate\PYGZus{}data.py\PYG{+w}{ }workload.json\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}n\PYG{+w}{ }\PYG{l+m}{1000}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }data/x.jsonl\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}model\PYG{+w}{ }gpt\PYGZhy{}4.1\PYGZhy{}mini\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}examples\PYG{+w}{ }data/x.real.jsonl
+\end{Verbatim}
+\end{kevcodebox}
+
+Для нестандартного endpoint используется \texttt{KEV\_GEN\_BASE\_URL}. \texttt{-\/-dry-run} печатает промпт без вызова модели --- удобно, когда записи пишет человек или когда нужно проверить инструкцию разметки. \texttt{-\/-examples} подмешивает реальные строки как style reference; это полезно, когда доменный язык трудно описать словами.
+
+\subsection*{Ручная сборка через data-скрипты}
+
+Четвёртый путь --- собрать небольшой батч вручную по prompt из \texttt{-\/-dry-run}. Skill рекомендует так делать для первых 100 записей, но не для тысячи: вручную легко получить однообразные формулировки и скрытую утечку шаблона.
+
+\section{Проверка данных перед обучением}
+
+Перед split и обучением данные нужно сделать скучными и предсказуемыми. Сначала прогоните валидацию и разбиение:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+python3\PYG{+w}{ }scripts/split\PYGZus{}data.py\PYG{+w}{ }data/x.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }data/x
+\end{Verbatim}
+\end{kevcodebox}
+
+Скрипт проверяет форму записей, соответствие меток типам вопросов, базовые аномалии и раскладывает данные по state в \texttt{train}, \texttt{calibration}, \texttt{development}. Разбиение по state, а не по строке вопроса, важно: один и тот же state с несколькими вопросами не должен попасть и в train, и в оценку.
+
+После split прочитайте отчёт. Плохие сигналы видны сразу:
+
+\begin{itemize}
+\tightlist
+\item
+  какой-то label встречается реже 5\% или вообще отсутствует;
+\item
+  state слишком длинные и обрезаются по контексту;
+\item
+  примеры однотипны, отличаются одним словом;
+\item
+  реальные записи случайно оказались только в train.
+\end{itemize}
+
+Для быстрого CPU-preflight без обучения можно поднять Modal-валидацию из skill:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+modal\PYG{+w}{ }run\PYG{+w}{ }scripts/kev\PYGZus{}modal.py::validate\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }data/x\PYG{+w}{ }\PYGZhy{}\PYGZhy{}init\PYGZhy{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b
+\end{Verbatim}
+\end{kevcodebox}
+
+Она полезна, когда данные собирались на другой машине, а обучать будете удалённо.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Проверка
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что смотреть
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Почему это ломает результат
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Формат label & choice = имя опции, noul = bool, score = индекс с 0 & Тренер учит не ту цель или падает на несовпадении ключей \\
+Доля классов & Нет ли редкого label \textless{} 5\% & Модель выучит majority answer и «улучшится» фиктивно \\
+Длина state & Влезает ли в training context & Длинные записи отбрасываются или теряют решающие поля \\
+Дубликаты state & Один state не в двух split & Утечка завышает accuracy \\
+Смысл вопросов & Инструкции и criteria совпадают с production & Модель обучится отвечать на другой контракт \\
+Размер выборки & Хватает ли строк на ожидаемый gain & Малый эффект утонет в доверительном интервале \\
+\end{longtable}
+
+\section{Обучение: параметры, которые действительно важны}
+
+\texttt{kev.train} принимает много флагов, но в первой delta-итерации важна небольшая группа.
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }data/x/train.jsonl\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}base\PYG{+w}{ }Qwen/Qwen3.5\PYGZhy{}4B\PYGZhy{}Base\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}init\PYGZus{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }2e\PYGZhy{}5\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/x\PYGZhy{}v1
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{-\/-epochs} для delta обычно держат маленьким: 1--2 эпохи. На реальных данных одна эпоха может быть достаточной; README приводит кейс, где одна эпоха на 5 219 размеченных жалобах consumer finance подняла Kev-4B с 0.804 до 0.904 на ранее не виденных жалобах. Это in-distribution gain, а не обещание универсального роста.
+
+\texttt{-\/-lr} --- главный предохранитель. Для warm-start от релизного чекпоинта разумная отправная точка \texttt{2e-5}. Слишком большой шаг быстро переписывает голову и LoRA под новый шум. Слишком маленький шаг на маленьком датасете не сдвинет модель заметно.
+
+\texttt{-\/-batch} и \texttt{-\/-accum} задают эффективный размер шага. Записи разной длины, маски нестандартные, поэтому batch часто маленький. На 4 GB GPU в README показан режим \texttt{-\/-batch\ 1\ -\/-accum\ 8} в bf16 для 0.8B. На CUDA типичный путь --- \texttt{-\/-dtype\ bf16} и \texttt{-\/-checkpointing\ 1}.
+
+\texttt{-\/-p\_none\_pair} и родственные augmentation-флаги управляют none-of-the-above примерами и другими вариантами аугментации. Для релизного 4B/9B рецепта в \texttt{AGENTS.md} указан \texttt{-\/-p\_none\_pair\ 0.25}. Для пользовательской delta это не обязательная магия, но полезная опция, если в production допустимый ответ «ничего из перечисленного» действительно встречается.
+
+\texttt{-\/-replay} нужен, когда вы учите на своём \texttt{-\/-data}, но хотите подмешать часть train-раздела замороженного suite:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }data/x/train.jsonl\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}replay\PYG{+w}{ }\PYG{l+m}{2000}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}init\PYGZus{}from\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}lr\PYG{+w}{ }2e\PYGZhy{}5\PYG{+w}{ }\PYGZhy{}\PYGZhy{}epochs\PYG{+w}{ }\PYG{l+m}{2}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}batch\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{8}\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}dtype\PYG{+w}{ }bf16\PYG{+w}{ }\PYGZhy{}\PYGZhy{}checkpointing\PYG{+w}{ }\PYG{l+m}{1}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}device\PYG{+w}{ }cuda\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/x\PYGZhy{}v1
+\end{Verbatim}
+\end{kevcodebox}
+
+Replay --- это страховка от забывания. Если после delta модель стала отлично отвечать на ваши тикеты, но просела на общих задачах больше чем на пару пунктов, replay и более низкий \texttt{-\/-lr} стоит проверить в первую очередь.
+
+Для sanity-run без своего датасета репозиторий даёт короткую команду:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.train\PYG{+w}{ }\PYGZhy{}\PYGZhy{}n\PYGZus{}per\PYGZus{}source\PYG{+w}{ }\PYG{l+m}{40}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}accum\PYG{+w}{ }\PYG{l+m}{4}\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/smoke
+\end{Verbatim}
+\end{kevcodebox}
+
+Она полезна не для качества, а для проверки окружения, токенизатора, масок и сохранения чекпоинта.
+
+\begin{kevcallout}{Практика}{practice}
+На Mac запускайте только один training process. В \texttt{AGENTS.md} прямо сказано: два процесса на MPS замедляют друг друга примерно в 10 раз. Это не теоретическое ограничение, а повседневная ловушка локальных экспериментов.
+\end{kevcallout}
+
+\section{Мониторинг и признаки здорового прогона}
+
+Тренер пишет артефакты в \texttt{-\/-out}. Для обычного LoRA-run это \texttt{training\_config.json}, \texttt{training\_metrics.json}, чекпоинт с \texttt{head.pt}, лог. Для full-weight режима есть resume-точки; о них --- следующая глава.
+
+На что смотреть во время и после прогона:
+
+\begin{itemize}
+\tightlist
+\item
+  обучение вообще стартовало и не упало на несовместимости \texttt{-\/-base}/\texttt{-\/-init\_from};
+\item
+  loss не стал \texttt{NaN} и не улетел в бесконечность;
+\item
+  размер батча/аккумуляции даёт стабильный шаг, а не OOM;
+\item
+  \texttt{training\_metrics.json} содержит понятные эпохальные метрики и градиентные нормы;
+\item
+  итоговый каталог загружается через \texttt{kev.benchmark} и \texttt{kev.serve}.
+\end{itemize}
+
+Если нужен быстрый внешний мониторинг без локальной GPU, skill-скрипт \texttt{kev\_modal.py} умеет \texttt{train}, \texttt{evaluate}, \texttt{compare}, \texttt{pull}. Но семантика та же: обучили, откалибровали температуру на calibration, оценили development.
+
+\section{Оценка против родителя}
+
+Обучение без сравнения с родителем --- это только расход GPU. Минимальный честный цикл такой:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/x\PYGZhy{}v1\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }data/x/development.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/x\PYGZhy{}v1\PYGZhy{}eval
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }jaredpalmer/kev\PYGZhy{}4b\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }data/x/development.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/base\PYGZhy{}eval
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.compare\PYG{+w}{ }\PYGZhy{}\PYGZhy{}candidate\PYG{+w}{ }runs/x\PYGZhy{}v1\PYGZhy{}eval\PYG{+w}{ }\PYGZhy{}\PYGZhy{}reference\PYG{+w}{ }runs/base\PYGZhy{}eval
+\end{Verbatim}
+\end{kevcodebox}
+
+\texttt{kev.benchmark} пишет \texttt{rows.json} и \texttt{report.json}. В rows остаются предсказания по каждому вопросу, включая логиты; report агрегирует accuracy, ECE, Brier, NLL, selective-метрики, permutation и isolation. \texttt{kev.compare} делает paired record-clustered bootstrap: candidate минус reference на тех же строках.
+
+Именно paired-сравнение отвечает на вопрос «стало ли лучше», а не «получилось ли другое число». Если вы сравниваете два разных набора строк, два разных промпта или два разных температурных режима, вывод будет грязным.
+
+Для sanity-check на своём JSONL можно использовать и режим без suite:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/smoke\PYG{+w}{ }\PYGZhy{}\PYGZhy{}data\PYG{+w}{ }heldout.jsonl\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/smoke\PYGZhy{}eval
+\end{Verbatim}
+\end{kevcodebox}
+
+А для оценки существующего endpoint есть remote-режим:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }\PYGZhy{}m\PYG{+w}{ }kev.benchmark\PYG{+w}{ }\PYGZhy{}\PYGZhy{}remote\PYG{+w}{ }http://127.0.0.1:8009\PYG{+w}{ }\PYGZhy{}\PYGZhy{}suite\PYG{+w}{ }evals/v7/decision\PYGZhy{}v7\PYG{+w}{ }\PYGZhy{}\PYGZhy{}out\PYG{+w}{ }runs/remote\PYGZhy{}eval
+\end{Verbatim}
+\end{kevcodebox}
+
+Он полезен, когда нужно проверить не локальный checkpoint, а уже поднятый сервис.
+
+\section{Калибровка после delta}
+
+Delta-обучение меняет не только accuracy. Оно меняет форму распределений. Поэтому после обучения нужно заново посмотреть на температуру. В Kev это отдельный шаг, а не побочный эффект тренировки.
+
+В skill-потоке температура подбирается на \texttt{calibration.jsonl}, пишется в чекпоинт и затем используется при serve/eval. Для ручного пути в репозитории есть скрипт:
+
+\begin{kevcodebox}{Bash}
+\begin{Verbatim}[commandchars=\\\{\}]
+uv\PYG{+w}{ }run\PYG{+w}{ }python\PYG{+w}{ }scripts/calibrate\PYGZus{}checkpoint.py\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}run\PYG{+w}{ }runs/x\PYGZhy{}v1/checkpoint\PYG{+w}{ }\PYG{l+s+se}{\PYGZbs{}}
+\PYG{+w}{  }\PYGZhy{}\PYGZhy{}rows\PYG{+w}{ }runs/x\PYGZhy{}v1/calibration/rows.json
+\end{Verbatim}
+\end{kevcodebox}
+
+Скрипт по умолчанию подбирает одну температуру по min mean NLL на лог-сетке 0.25..4 (\texttt{TEMPERATURE\_FIT\_METHOD} в \texttt{kev.metrics}) и пишет её в \texttt{head.pt}. Опционально можно передать \texttt{-\/-transfer} для отчёта. \texttt{-\/-temperature} позволяет записать значение вручную, но тогда cross-validation отчёт по умолчанию не считается.
+
+\begin{kevcallout}{Ловушка}{trap}
+Никогда не подбирайте температуру на \texttt{development.jsonl} и не превращайте development в вечный тюнинг-таргет. Development выбирает итерацию. Для финального решения держите нетронутый holdout или реальный production-срез.
+\end{kevcallout}
+
+\section{Типовые отказы и как их читать}
+
+Самая неприятная категория ошибок --- те, где обучение «успешно» завершилось, но результат нельзя использовать.
+
+\textbf{Утечка.} Один и тот же state или почти одинаковый шаблон попал в train и development. Accuracy подпрыгнула, а в production модель не стала лучше. Лечится разбиением по state, дедупликацией и отдельным реальным holdout.
+
+\textbf{Слишком мало states.} 50--100 записей могут быть полезны как smoke test, но не как доказательство. \texttt{plan\_size.py} нужен именно затем, чтобы заранее оценить, различим ли ожидаемый gain. Если CI после сравнения широкий и пересекает ноль, вывод простой: данных мало или эффект мал.
+
+\textbf{Неправильный тип метки.} Choice-label записан текстом опции, а не ключом; score-label записан как 1..5 вместо 0..4; noul-label записан строкой. Такие ошибки иногда ловятся валидацией, иногда маскируются под плохое качество.
+
+\textbf{Переобучение.} Train loss падает, development сначала растёт, потом деградирует; confident errors растут. Причины обычно скучные: слишком большой lr, слишком много эпох, маленький и однообразный датасет, отсутствие replay при узком домене.
+
+\textbf{Забывание.} Доменный набор стал лучше, но общие кейсы просели заметно больше пары пунктов. Это сигнал проверить \texttt{-\/-lr}, число эпох, размер и разнообразие данных, включить \texttt{-\/-replay}.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 4\tabcolsep) * \real{0.3333}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Симптом
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Вероятная причина
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Что сделать
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+Accuracy выросла, но сравнение незначимо & Мало данных или маленький эффект & \texttt{plan\_size.py\ -\/-from-result}, собрать больше целевых примеров \\
+Резкий рост accuracy на development & Утечка по state/шаблону & Пересобрать split, проверить дубликаты и near-duplicates \\
+Модель хуже родителя на общих задачах & Забывание & Ниже lr, меньше эпох, добавить replay \\
+Ошибки сосредоточены в confident errors & Плохая калибровка или шумные метки & Проверить calibration split, labels, перечитать \texttt{errors.jsonl} \\
+Тренер падает до первого шага & Несовместимый \texttt{-\/-init\_from}/\texttt{-\/-base} & Сверить базу, revision, LoRA rank, head size \\
+OOM на GPU & Слишком большой batch/контекст & \texttt{-\/-batch\ 1}, \texttt{-\/-accum} больше, \texttt{-\/-checkpointing\ 1}, \texttt{-\/-dtype\ bf16} \\
+\end{longtable}
+
+\section{Практический цикл одной итерации}
+
+Если нужен короткий рабочий ритуал, он выглядит так.
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Зафиксируйте контракт вопросов и реальные примеры.
+\item
+  Соберите JSONL: \texttt{extract\_workload.py} / \texttt{convert\_data.py} / \texttt{generate\_data.py}.
+\item
+  Оцените размер: \texttt{plan\_size.py}.
+\item
+  Разбейте и проверьте: \texttt{split\_data.py}.
+\item
+  Обучите delta от релизного чекпоинта: \texttt{kev.train\ -\/-init\_from\ ...}.
+\item
+  Оцените candidate и baseline: \texttt{kev.benchmark}.
+\item
+  Сравните paired bootstrap: \texttt{kev.compare}.
+\item
+  Перекалибруйте температуру и прогоните serving-check.
+\item
+  Прочитайте \texttt{errors.jsonl}/rows и улучшайте данные, а не только флаги.
+\end{enumerate}
+
+Именно данные обычно дают следующий прирост. Skill формулирует это прямо: после первого прогона рычаг --- ошибки модели, исправленная \texttt{guidance}, добавленные трудные записи, новый split и новый run с именем \texttt{x-v2}. Переходить на больший размер модели стоит, когда данные уже перестали двигать меньший.
+
+\section*{Упражнения}
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  Запустите \texttt{python3\ scripts/extract\_workload.py} на небольшом репозитории с классификацией тикетов или модерацией. Найдите хотя бы один вопрос, который нельзя перенести в System One без уточнения criteria.
+\item
+  Возьмите 30 реальных размеченных строк и конвертируйте их через \texttt{convert\_data.py}. Нарочно сломайте один label (например, score 1..5 вместо 0..4) и посмотрите, где ошибка обнаружится.
+\item
+  С помощью \texttt{plan\_size.py} оцените размер датасета для baseline accuracy 0.70 и желаемого gain 0.04. Затем повторите для gain 0.10. Объясните, почему второй план дешевле.
+\item
+  Обучите smoke-run на маленьком \texttt{-\/-n\_per\_source} и убедитесь, что \texttt{kev.benchmark\ -\/-data\ ...} читает полученный checkpoint. Цель упражнения --- воспроизводимый цикл, а не качество.
+\item
+  Сделайте две версии одного датасета: со случайным split и с разбиением по state. Сравните отчёты и опишите, где могла возникнуть утечка.
+\item
+  Возьмите готовый \texttt{report.json} после fine-tune и посчитайте вручную, какие поля нужны для решения «выкатывать ли модель»: accuracy, Brier/ECE, confident errors, coverage at error budget.
+\item
+  Спланируйте delta-итерацию \texttt{x-v2}: какие 20--50 новых примеров вы бы добавили после просмотра \texttt{errors.jsonl}, и почему это лучше, чем просто поднять \texttt{-\/-epochs}.
+\end{enumerate}
