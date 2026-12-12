@@ -228,3 +228,8 @@ parts:
         number: "G"
         kicker: "Приложение G"
         title: "Железо, память и стоимость"
+
+      - file: "src/appendix-h-references.md"
+        number: "H"
+        kicker: "Приложение H"
+        title: "Источники и provenance"
