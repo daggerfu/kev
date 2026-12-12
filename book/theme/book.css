@@ -374,3 +374,14 @@ hr {
   border-top: 0.6pt solid #d8d8d8;
   margin: 6mm 0;
 }
+
+
+/* ---- formula cards -------------------------------------------------------- */
+.formula { margin: 0.9em 0 1em; padding: 0.75em 0.9em; border: 1px solid #d8deea; border-left: 4px solid #1d4ed8; background: #fbfcff; break-inside: avoid; }
+.formula-title { font-family: "Liberation Sans", sans-serif; font-size: 8.5pt; font-weight: bold; letter-spacing: 0.03em; color: #1d4ed8; text-transform: uppercase; margin-bottom: 0.45em; }
+.formula .math, .formula pre { margin: 0.2em 0 0.55em; padding: 0.55em 0.7em; background: #f3f5f8; border: 1px solid #e3e6eb; font-size: 8.8pt; line-height: 1.45; white-space: pre-wrap; }
+.formula-note { font-size: 9.5pt; color: #333; }
+.formula-note p:last-child { margin-bottom: 0; }
+.figure { margin: 1em 0; break-inside: avoid; }
+.figure-caption { font-family: "Liberation Sans", sans-serif; font-size: 8.8pt; color: #555; margin-top: 0.35em; }
+pre.code-block { margin: 0.7em 0 1em; padding: 0.7em 0.8em; background: #f6f8fa; border: 1px solid #e3e6eb; font-family: "Liberation Mono", "DejaVu Sans Mono", monospace; font-size: 8.5pt; line-height: 1.4; overflow-wrap: break-word; white-space: pre-wrap; }

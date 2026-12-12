@@ -84,21 +84,148 @@ def user_tokens(tok, text):
 
 ## 10.4 `branch_mask`: кто кого видит
 
-Packed-форма передаёт в backbone одну последовательность и аддитивную маску. Правило простое:
+Packed-форма передаёт в backbone одну последовательность и аддитивную маску. Это центральный механизм, который отличает decision-модель от обычного causal LM.
+
+### Обычная causal mask (для сравнения)
+
+В обычном decoder-LM токен `i` видит все токены `j <= i`:
 
 ```text
-attend(i, j)  <=>  j <= i  и  (seg[j] == 0  или  seg[j] == seg[i])
+LM causal:
+      j0 j1 j2 j3 j4
+  i0 [ 1  0  0  0  0]
+  i1 [ 1  1  0  0  0]
+  i2 [ 1  1  1  0  0]
+  i3 [ 1  1  1  1  0]
+  i4 [ 1  1  1  1  1]
 ```
 
-То есть токен вопроса k видит state и свой вопрос, но не соседние вопросы. Внутри ветки действует обычная причинность: вариант 2 видит вариант 1, `<decide>` видит всё.
+Если так прогнать `[state, q1, q2]`, то `q2` увидит `q1`. Для генерации это нормально, для независимых решений — нет.
 
-`branch_mask_batch` возвращает additive-маску `[B, 1, L, L]`, где запрещённые позиции заполнены `finfo.min`, а не `-inf`: так softmax остаётся конечным даже на полностью закрытой строке. Позиции паддинга помечены `seg = -1` и не видны никому; диагональ разрешена всегда, чтобы ни одна строка не была полностью закрыта.
+### Block-causal mask в Kev
 
-Для `option_isolation=True` добавляется ещё одно ограничение: токен варианта j видит state, инструкцию и только свой span; `<decide>` видит все варианты. Это делает представления вариантов перестановочно-инвариантными, но работает только на attention-only базе (см. 7.2).
+Kev добавляет правило сегментов. В `kev/model.py` (упрощённо, с комментариями):
 
-> **Ловушка.** Маска — это обещание, которое умеет выполнять только attention. У Qwen3.5 есть слои Gated DeltaNet: они рекуррентные и обновляют состояние по всей последовательности, игнорируя `attention_mask`. Поэтому для гибридных баз Kev не использует packed-маску, а гоняет каждый вопрос отдельной причинной строкой. Если вы портируете `encode` на гибридную модель и оставите packed-форму, изоляция вопросов сломается молча: ошибки не будет, будет неверный ответ.
+```python
+def branch_mask_batch(segs, device, dtype=torch.float32, opts=None, length=None):
+    """Batched block-causal mask, additive [B,1,L,L]."""
+    L = max(max(len(s) for s in segs), length or 0)
+    s = torch.full((len(segs), L), -1, device=device)      # -1 = padding
+    for b, seg in enumerate(segs):
+        s[b, : len(seg)] = torch.tensor(seg, device=device)
 
-## 10.5 Лимиты: тренировка, сервер, допуск
+    causal = torch.tril(torch.ones(L, L, dtype=torch.bool, device=device))  # нельзя в будущее
+    same = (s[:, None, :] == s[:, :, None]) | (s[:, None, :] == 0)          # своя branch или state
+    valid_key = (s != -1)[:, None, :]                                        # pad не виден
+    allow = causal[None] & same & valid_key
+
+    if opts is not None:
+        # Option isolation: option span видит state + instruction + только свой span.
+        # <decide> видит все option spans своего вопроса.
+        o = torch.full((len(segs), L), OPT_NONE, device=device)
+        for b, op in enumerate(opts):
+            o[b, : len(op)] = torch.tensor(op, device=device)
+        key_is_option = (o[:, None, :] >= 0)
+        query_is_decide = (o[:, :, None] == OPT_DECIDE)
+        same_option = o[:, None, :] == o[:, :, None]
+        allow = allow & (~key_is_option | query_is_decide | same_option)
+
+    # Диагональ всегда разрешена, чтобы не было полностью замаскированной строки.
+    allow = allow | torch.eye(L, dtype=torch.bool, device=device)[None]
+    return torch.zeros(len(segs), L, L, dtype=dtype, device=device).masked_fill(~allow, torch.finfo(dtype).min)[:, None]
+```
+
+Что важно в этом коде:
+
+- `causal` — обычная нижнетреугольная маска;
+- `same | from_state` (через `s[:, None, :] == 0`) — разрешает state всем и запрещает чужие branch;
+- `valid_key` — паддинг не становится «видимым контекстом»;
+- `masked_fill(~allow, finfo(dtype).min)` — additive mask для attention (`-inf`-аналог, но численно безопаснее);
+- диагональ оставлена даже для pad-строк, чтобы softmax не получал полностью запрещённую строку.
+
+### Таблица «кто кого видит»
+
+Для записи `[state] [q1 instr, optA, optB, decide] [q2 instr, optA, optB, decide]`:
+
+| Query \ Key | State | Q1 instr | Q1 options | Q1 decide | Q2 instr | Q2 options | Q2 decide |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| State | да (causal) | нет | нет | нет | нет | нет | нет |
+| Q1 instr | да | да (causal) | нет будущего | нет | нет | нет | нет |
+| Q1 option | да | да | да в своём вопросе* | нет | нет | нет | нет |
+| Q1 decide | да | да | да | да | нет | нет | нет |
+| Q2 instr | да | нет | нет | нет | да (causal) | нет будущего | нет |
+| Q2 option | да | нет | нет | нет | да | да в своём вопросе* | нет |
+| Q2 decide | да | нет | нет | нет | да | да | да |
+
+`*` При `option_isolation=True` option span не видит другие option spans, только state+instruction+себя; `<decide>` всё равно видит все option spans своего вопроса.
+
+### Prefix + branches
+
+Один и тот же state используется всеми вопросами. Это можно представить как prefix, от которого расходятся независимые ветки:
+
+```text
+                    ┌─ [q1 instr][opt][opt][decide]
+[state prefix] ─────┤
+                    └─ [q2 instr][opt][opt][decide]
+```
+
+В packed attention-only форме это одна последовательность с block-causal mask. В row form это физически отдельные строки. Семантика одна: вопрос видит state, но не чужие вопросы.
+
+### Почему row form обязателен для hybrid/DeltaNet
+
+У Qwen3.5 слои Gated DeltaNet/linear attention обновляют recurrent state по всей последовательности. Маска attention на них не действует так же, как на обычном softmax-attention. Поэтому `DecisionModel.rows_form()` возвращает `True` для hybrid backbone:
+
+```python
+def rows_form(self, encs):
+    # Hybrid backbone (Gated DeltaNet) не может честно выполнить packed block-causal mask.
+    return self.hybrid or max((len(e["ids"]) for e in encs), default=0) > SERVE_MAX_PACKED
+```
+
+Для row form запись раскладывается так:
+
+```python
+# encode() строит packed запись; rows_of() делит её на state prefix и question rows.
+state_ids, state_pos, rows = rows_of(enc)
+# row = [state prefix] + [question branch]
+# каждая row прогоняется обычным causal pass, без cross-branch leakage
+```
+
+Это дороже по compute (state считается повторно), но честно по семантике.
+
+> **Ловушка.** Маска — это обещание, которое умеет выполнять только attention. Если вы портируете packed-mask путь на гибридную модель и оставите DeltaNet слои активными, изоляция вопросов сломается молча: ошибки не будет, будет неверный ответ.
+
+## 10.5 Row form: как выглядит одна строка
+
+Когда Kev не может использовать packed mask (hybrid backbone или слишком длинный packed запрос), он раскладывает запись на независимые строки. Концептуально:
+
+```python
+# Упрощённый путь из kev/model.py.
+def rows_of(enc):
+    # seg==0 -> state prefix; seg==k -> tokens вопроса k
+    Ls = enc["seg"].count(0)
+    state_ids = enc["ids"][:Ls]
+    state_pos = enc["pos"][:Ls]
+
+    rows = []
+    start = Ls
+    for k, (d, oi) in enumerate(zip(enc["decide_idx"], enc["opt_idx"]), start=1):
+        end = d + 1  # <decide> — последний токен question branch
+        rows.append({
+            "ids": enc["ids"][start:end],      # токены только этой ветки
+            "pos": enc["pos"][start:end],      # позиции продолжаются после state
+            "decide": d - start,               # индекс <decide> внутри row
+            "opts": [o - start for o in oi],   # индексы </opt> внутри row
+        })
+        start = end
+    return state_ids, state_pos, rows
+
+# Потом каждая row склеивается как: [state] + [branch]
+# и прогоняется обычным causal forward без специальной межветочной маски.
+```
+
+Это и есть смысл `prefix+branches`: общий prefix (state) + независимые branch rows. Для attention-only моделей это эквивалентно packed block-causal mask; для DeltaNet/hybrid это единственный корректный путь.
+
+## 10.6 Лимиты: тренировка, сервер, допуск
 
 В `kev/model.py` зафиксированы два набора контекста:
 
@@ -115,7 +242,7 @@ attend(i, j)  <=>  j <= i  и  (seg[j] == 0  или  seg[j] == seg[i])
 
 Не считайте токены «на глаз» по словам. Один и тот же текст на русском и английском даёт разное число токенов, а JSON с ключами — больше, чем кажется. Проверяйте `len(encode(tok, rec)["ids"])` или `fits(rec, tok)` до отправки в прод.
 
-## 10.6 Один `encode` для трейна и сервинга
+## 10.8 Один `encode` для трейна и сервинга
 
 Соблазн сделать отдельный «быстрый» формат для сервера велик: убрать лишние пробелы, переставить поля, иначе отрендерить JSON. Kev так не делает. `api.to_record` превращает TypeSafe-запрос во внутреннюю запись, `data.materialize` строит обучающие записи через тот же путь, и оба попадают в один `encode`. Поэтому текст на трейне и на сервере совпадает байт в байт, а не «примерно».
 
@@ -129,7 +256,7 @@ attend(i, j)  <=>  j <= i  и  (seg[j] == 0  или  seg[j] == seg[i])
 
 Если вы вручную соберёте строку для обучения, а на сервер отправите JSON, модели придётся учиться двум разным распределениям. Это классический train/serve skew, и он проявляется как «на трейне 0.9, в проде 0.7».
 
-## 10.7 Где ещё ломается токенизация
+## 10.9 Где ещё ломается токенизация
 
 **Смена базового токенизатора.** Чекпоинт хранит `base` и `base_revision`; загрузчик берёт токенизатор оттуда. Если вы подмените базу на другую ревизию с другим словарём, id служебных токенов изменятся, и head, обученный на старых id, будет читать не те позиции. `Checkpoint.warm_start` сравнивает `base` и `base_revision` до загрузки — не обходите эту проверку.
 
@@ -141,7 +268,7 @@ attend(i, j)  <=>  j <= i  и  (seg[j] == 0  или  seg[j] == seg[i])
 
 **Служебные токены в данных.** Даже после `user_tokens` вы можете встретить `<|box_start|>` в тексте, который не проходил через эту функцию (например, в критериях, собранных вручную). Единый путь `to_record` → `encode` закрывает этот риск; ручная сборка — нет.
 
-## 10.8 Позиции: state, ветки и option isolation
+## 10.10 Позиции: state, ветки и option isolation
 
 `encode` возвращает `pos` — не сквозной счётчик по всей записи. State занимает позиции `0..S-1`, где `S = 1 + len(state_tokens)` (единица — открывающий `<state>`). Каждая ветка начинает нумерацию заново с `p0 = S`:
 
@@ -159,7 +286,7 @@ state:   pos 0 1 2 ... S-1
 
 > **Ловушка.** Если вы вызываете backbone напрямую и не передаёте `position_ids`, Hugging Face подставит `0..L-1` по всей строке. Для packed-формы это сдвинет ветки, для row-формы — ещё и оборвёт соответствие с обучением. Всегда передавайте `enc["pos"]`; тест `test_rows_match_packed` ловит именно такую ошибку.
 
-## 10.9 Батч: padding, маска и метки
+## 10.11 Батч: padding, маска и метки
 
 Одна запись — редкий случай. На трейне и на сервере записи собираются в батч, и `_pad_rows` выравнивает их вправо:
 
@@ -181,7 +308,7 @@ state:   pos 0 1 2 ... S-1
 
 Наконец, батч меняет порядок суммирования. Floating-point сложение не ассоциативно, поэтому вероятности одной и той же записи в батче из 1 и из 64 могут отличаться в последних битах. Именно поэтому в отчётах пишут «совпадает в пределах fp-шума», а не «бит в бит». Если вам нужна побитовая воспроизводимость, фиксируйте не только seed, но и состав батча.
 
-## 10.10 Лишние токены: как рендерится state
+## 10.12 Лишние токены: как рендерится state
 
 Строка `"Customer is angry"` и JSON `{"customer": {"mood": "angry"}}` — это разное число токенов и разный текст для модели. `api.render` превращает структуру в плоский текст с метками:
 
@@ -201,7 +328,7 @@ items:
 
 Возьмите свой самый длинный state и прогоните его через `api.render`, затем через `len(encode(...))`. Посмотрите, сколько токенов дают имена полей, сколько — отступы, сколько — реальный текст. Часто половина бюджета уходит на структуру, а не на содержание.
 
-## 10.11 Как измерить свою запись
+## 10.13 Как измерить свою запись
 
 Минимальный скрипт, который стоит держать рядом с датасетом:
 

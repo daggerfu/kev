@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import html
 import re
+import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -78,9 +80,52 @@ def include_markdown(match: re.Match[str]) -> str:
     return path.read_text(encoding="utf-8").rstrip("\n")
 
 
+def _formula_card(match: re.Match[str]) -> str:
+    kind = match.group(1).strip().lower()
+    title = html.escape(match.group(2).strip())
+    body = match.group(3).strip()
+    # split optional caption/notes after a line starting with 'Note:' or '---'
+    note = ""
+    m = re.split(r"\n\s*(?:Note:|Примечание:)\s*", body, maxsplit=1)
+    formula = m[0].strip()
+    if len(m) > 1:
+        note = m[1].strip()
+    formula_html = html.escape(formula)
+    note_html = f'<div class="formula-note">{render_markdown(note)}</div>' if note else ''
+    return (
+        f'<div class="formula formula-{kind}">'
+        f'<div class="formula-title">{title}</div>'
+        f'<pre class="math" data-latex="{html.escape(formula, quote=True)}">{formula_html}</pre>'
+        f'{note_html}</div>'
+    )
+
+
+def preprocess_formulas(text: str) -> str:
+    # Explicit formula cards: :::formula Title ... :::
+    def repl_card(m: re.Match[str]) -> str:
+        title = m.group(1).strip()
+        body = m.group(2).strip()
+        return _formula_card(type('M', (), {'group': lambda self, i: ['formula', title, body][i-1]})())
+    text = re.sub(r"(?ms)^:::formula\s+(.+?)\n(.*?)\n:::\s*$", repl_card, text)
+
+    # Display math $$...$$ -> readable static block (PDF-safe fallback; LaTeX kept in data-latex)
+    def repl_display(m: re.Match[str]) -> str:
+        formula = m.group(1).strip()
+        return f'<div class="formula formula-display"><pre class="math" data-latex="{html.escape(formula, quote=True)}">{html.escape(formula)}</pre></div>'
+    text = re.sub(r"(?ms)^\$\$\s*(.+?)\s*\$\$\s*$", repl_display, text)
+
+    # Inline math $...$ (simple, avoid $$ and currency-like cases)
+    def repl_inline(m: re.Match[str]) -> str:
+        formula = m.group(1).strip()
+        return f'<code class="math-inline" data-latex="{html.escape(formula, quote=True)}">{html.escape(formula)}</code>'
+    text = re.sub(r"(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)", repl_inline, text)
+    return text
+
+
 def render_markdown(text: str) -> str:
     text = re.sub(r"<!--\s*snippet:\s*([^\s]+)\s*-->", include_markdown, text)
     text = re.sub(r"<!--\s*include:\s*([^\s]+)\s*-->", include_code, text)
+    text = preprocess_formulas(text)
     md = MarkdownIt("commonmark", {"html": True, "typographer": True})
     md.enable("table")
     md.enable("strikethrough")
@@ -132,7 +177,22 @@ def toc_html(parts: list[dict]) -> str:
     return '<table class="toc-table">' + "".join(rows) + "</table>"
 
 
-def cover_html(config: dict) -> str:
+def _git_short() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT.parent, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "nogit"
+
+
+def build_version() -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return f"build {ts} · git {_git_short()}"
+
+
+def cover_html(config: dict, version: str) -> str:
     return f"""
 <section class="cover">
   <div class="cover-rule"></div>
@@ -143,6 +203,7 @@ def cover_html(config: dict) -> str:
     <div>{html.escape(config["author"])}</div>
     <div>{html.escape(config["date"])}</div>
     <div>{html.escape(config["edition"])}</div>
+    <div class="cover-version">{html.escape(version)}</div>
   </div>
 </section>
 """
@@ -159,6 +220,7 @@ def part_page_html(part: dict) -> str:
 
 def build() -> Path:
     config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    version = build_version()
     parts = config["parts"]
     rendered_parts: list[tuple[dict, str]] = []
     toc_parts: list[dict] = []
@@ -185,7 +247,7 @@ def build() -> Path:
 
     pygments_css = HtmlFormatter(style="friendly").get_style_defs(".code-block")
     css = (ROOT / "theme" / "book.css").read_text(encoding="utf-8") + "\n" + pygments_css
-    body = cover_html(config)
+    body = cover_html(config, version)
     body += f'<section class="toc"><div class="toc-kicker">Содержание</div>{toc_html(toc_parts)}</section>'
     for part, chapter_html in rendered_parts:
         body += part_page_html(part)
@@ -205,7 +267,25 @@ def build() -> Path:
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "kev-book.html").write_text(document, encoding="utf-8")
     pdf = OUT / "kev-book.pdf"
-    HTML(string=document, base_url=str(ROOT)).write_pdf(pdf, stylesheets=[CSS(string=css)])
+    HTML(string=document, base_url=str(ROOT)).write_pdf(
+        pdf,
+        stylesheets=[CSS(string=css)],
+        custom_metadata=True,
+    )
+    # Set PDF metadata including build version when pikepdf is available.
+    try:
+        import pikepdf
+        with pikepdf.open(pdf, allow_overwriting_input=True) as doc:
+            with doc.open_metadata() as meta:
+                meta["dc:title"] = config["title"]
+                meta["dc:creator"] = [config.get("author", "")]
+                meta["dc:description"] = config.get("subtitle", "")
+                meta["pdf:Producer"] = f"Kev book build ({version})"
+                meta["xmp:CreatorTool"] = f"book/build.py ({version})"
+            doc.save(pdf)
+    except Exception:
+        pass
+    return pdf
     return pdf
 
 
