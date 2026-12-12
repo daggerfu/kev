@@ -170,6 +170,37 @@ def preprocess_formulas(text: str) -> str:
     return text
 
 
+def _lang_label(lang: str) -> str:
+    lang = (lang or 'text').strip().lower()
+    labels = {
+        'json': 'JSON', 'python': 'Python', 'py': 'Python', 'bash': 'Bash', 'sh': 'Bash',
+        'text': 'Text', 'txt': 'Text', 'yaml': 'YAML', 'yml': 'YAML', 'toml': 'TOML',
+        'javascript': 'JavaScript', 'js': 'JavaScript', 'ts': 'TypeScript', 'tsx': 'TSX',
+        'html': 'HTML', 'css': 'CSS', 'sql': 'SQL', 'markdown': 'Markdown', 'md': 'Markdown',
+    }
+    return labels.get(lang, lang.upper() if len(lang) <= 4 else lang.capitalize())
+
+
+def _fence_renderer(tokens, idx, options, env):
+    token = tokens[idx]
+    info = (token.info or '').strip()
+    lang = (info.split() or ['text'])[0].lower()
+    code = token.content.rstrip('\n')
+    try:
+        lexer = get_lexer_by_name(lang, stripall=False)
+    except Exception:
+        lexer = TextLexer(stripall=False)
+    body = highlight(code, lexer, HtmlFormatter(nowrap=True))
+    label = _lang_label(lang)
+    cls = f"code-block language-{html.escape(lang)}"
+    return (
+        f'<div class="code-wrap">'
+        f'<div class="code-lang">{html.escape(label)}</div>'
+        f'<pre class="{cls}"><code>{body}</code></pre>'
+        f'</div>'
+    )
+
+
 def render_markdown(text: str) -> str:
     text = re.sub(r"<!--\s*snippet:\s*([^\s]+)\s*-->", include_markdown, text)
     text = re.sub(r"<!--\s*include:\s*([^\s]+)\s*-->", include_code, text)
@@ -177,6 +208,7 @@ def render_markdown(text: str) -> str:
     md = MarkdownIt("commonmark", {"html": True, "typographer": True})
     md.enable("table")
     md.enable("strikethrough")
+    md.add_render_rule("fence", _fence_renderer)
     return md.render(text)
 
 

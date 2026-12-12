@@ -211,3 +211,9 @@ loss = F.cross_entropy(logits, y)   # y = индекс правильного op
 3. Найдите `rows_form()` и объясните, почему условие включает и hybrid, и слишком длинный packed запрос.
 4. Где в checkpoint хранится temperature и почему она не меняет argmax?
 5. Какой тест вы бы добавили, если бы меняли mask-логику?
+
+## Источники
+
+- Код Kev (этот репозиторий): `kev/api.py`, `kev/model.py`, `kev/train.py`, `kev/checkpoint.py`, `kev/serve.py`
+- Контракт API: `tests/test_api.py`, `README.md`
+- История/протокол: `PLAN.md`, `AGENTS.md`, `docs/model-cards/`

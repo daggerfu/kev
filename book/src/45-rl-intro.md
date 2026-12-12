@@ -155,3 +155,10 @@ Supervised подход: размечаем лучший первый шаг. RL
 - Главное в RL — корректный reward; плохой reward даёт reward hacking.
 - Для decision-моделей RL полезен в средах с feedback, но supervised baseline обычно дешевле и стабильнее.
 - Даже RL-модель нужно оценивать calibration/NLL/selective metrics, а не только средним reward.
+
+## Источники
+
+- Sutton, Barto. *Reinforcement Learning: An Introduction* (2nd ed.). http://incompleteideas.net/book/the-book-2nd.html
+- Schulman et al. PPO (2017). https://arxiv.org/abs/1707.06347
+- Rafailov et al. DPO (2023). https://arxiv.org/abs/2305.18290
+- Ouyang et al. InstructGPT/RLHF (2022). https://arxiv.org/abs/2203.02155

@@ -218,3 +218,9 @@ def messages(record):
 
 - Репозиторий: `https://github.com/togethercomputer/tev1`
 - Ревизия, разобранная в книге: `1dde778` (локальный clone: `/tmp/tev1`)
+
+## Источники
+
+- Tev repository: https://github.com/togethercomputer/tev1
+- Разобранная ревизия: `1dde778` (локальный clone `/tmp/tev1`)
+- Локальные файлы: `examples/decide.py`, `finetune.py`, `evals/metric.py`, `evals/eval.py`

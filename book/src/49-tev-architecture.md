@@ -141,3 +141,9 @@ Tev проще внедрить в существующий LLM endpoint. Kev с
 - Контракт простой: `state/question/options -> одна буква`.
 - В реализации Tev опирается на prompt discipline + regex/logprobs.
 - По сравнению с Kev это проще интегрировать, но менее «жёстко» по архитектурным инвариантам decision head.
+
+## Источники
+
+- Tev repository: https://github.com/togethercomputer/tev1
+- Разобранная ревизия: `1dde778` (локальный clone `/tmp/tev1`)
+- Локальные файлы: `README.md`, `examples/decide.py`

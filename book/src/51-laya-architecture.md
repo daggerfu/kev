@@ -139,3 +139,9 @@ hidden states for all tokens
 - Типы вопросов (`choice/score/noul`) встроены в контракт.
 - `[MASK]` используется как marker для чтения score варианта.
 - Это архитектурно проще в некоторых местах, но отличается от Kev по mask/branch/multi-question механике.
+
+## Источники
+
+- Laya repository: https://github.com/nandhakishorm/laya
+- Разобранная ревизия: `a3f64e7` (локальный clone `/tmp/laya`)
+- Локальные файлы: `laya/common.py`, `README.md`

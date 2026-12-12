@@ -160,3 +160,9 @@ Laya полезно изучать рядом с Kev, потому что она
 - Репозиторий: `https://github.com/nandhakishorm/laya`
 - Ревизия: `a3f64e7` (локальный clone: `/tmp/laya`)
 - Файлы: `laya/common.py`, `laya/fast.py`, `README.md`
+
+## Источники
+
+- Laya repository: https://github.com/nandhakishorm/laya
+- Разобранная ревизия: `a3f64e7` (локальный clone `/tmp/laya`)
+- Локальные файлы: `laya/common.py`, `laya/fast.py`, `laya/agent.py`, `README.md`
