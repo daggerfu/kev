@@ -241,8 +241,10 @@ def build_version() -> str:
 
 
 def cover_html(config: dict, version: str) -> str:
-    cover_img = ROOT / "assets" / "cover-decision-model.png"
-    img_tag = f'<img class="cover-figure" src="assets/cover-decision-model.png" alt="Decision model diagram" />' if cover_img.exists() else ''
+    cover_img = ROOT / "assets" / "cover-user.png"
+    if not cover_img.exists():
+        cover_img = ROOT / "assets" / "cover-decision-model.png"
+    img_tag = f'<img class="cover-figure" src="{cover_img.relative_to(ROOT).as_posix()}" alt="Cover" />' if cover_img.exists() else ''
     return f"""
 <section class="cover">
   <div class="cover-rule"></div>

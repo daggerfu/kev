@@ -113,11 +113,14 @@ a {
 }
 
 .cover-figure {
-  width: 150mm;
+  width: 140mm;
   max-width: 100%;
-  margin: 6mm 0 0 0;
+  max-height: 170mm;
+  object-fit: contain;
+  margin: 6mm auto 0 auto;
+  display: block;
   border: 0.6pt solid #dbe4f0;
-  background: #f8fafc;
+  background: #ffffff;
 }
 
 .cover-meta {
