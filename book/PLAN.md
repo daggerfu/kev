@@ -368,6 +368,7 @@ book/
     appendix-a-api.md
     ...
     appendix-g-hardware.md
+    appendix-h-references.md
   code/
     python/                  # first_request, ollama_probe, decoder_decision, encoder_decision
     chess/
