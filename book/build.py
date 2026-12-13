@@ -181,7 +181,10 @@ def _lang_label(lang: str) -> str:
     return labels.get(lang, lang.upper() if len(lang) <= 4 else lang.capitalize())
 
 
-def _fence_renderer(tokens, idx, options, env):
+def _fence_renderer(*args):
+    # markdown-it-py < 4 called the rule as (tokens, idx, options, env).
+    # 4.x binds it to the renderer, so a leading ``self`` is prepended.
+    tokens, idx, options, env = args[-4:]
     token = tokens[idx]
     info = (token.info or '').strip()
     lang = (info.split() or ['text'])[0].lower()
